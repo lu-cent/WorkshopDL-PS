@@ -1,0 +1,2 @@
+42fd00157c24b786626c9328b6fee1b3b5a25d4bb6a4cb8cb3d7fdc75528b3f5  WorkshopDL-PS.exe
+11a1156797afb20a3222d51ef84549f3bdfc72f9b28e2ef9a881ed9cca671931  WorkshopDL-PS.ps1
