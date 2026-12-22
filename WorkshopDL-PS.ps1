@@ -911,6 +911,7 @@ function Start-Download {
             Write-Log "(批次 $batchNo/$numBatches) 下载 $($pending.Count) 个 Mod：$($pending -join ', ')"
 
             $output = ""
+            $displayOutput = ""
             $noRetryIds = @()
 
             # ---------- 重试循环 ----------
@@ -1002,9 +1003,15 @@ function Start-Download {
                     if (-not $output) { $output = "" }
                     $errOut = (Get-Content -LiteralPath $tempErr -Raw -ErrorAction SilentlyContinue)
                     if ($errOut) { $output += "`n" + $errOut }
+                    $displayOutput = $output
                     if ($watchdogTimeout) {
                         # 看门狗 Kill → 逐项按 Timeout 分类（500ms 快速重试续传），复用现有分类重试
-                        foreach ($id in $pending) { $output += "`nERROR! Download item $id failed (Timeout)." }
+                        # 已在本 attempt 成功的 id 不合成失败行；合成行只进 $output 供分类/重试，不污染「最后输出」
+                        foreach ($id in $pending) {
+                            if ($output -notmatch ('Success\.\s*Downloaded item\s+' + [regex]::Escape($id) + '\b')) {
+                                $output += "`nERROR! Download item $id failed (Timeout)."
+                            }
+                        }
                     }
                     # 快速登录失败：@NoPromptForPassword 生效时进程自行退出，看门狗可能来不及轮询命中；
                     # 输出里出现同类提示特征时同样按 AuthPrompt 短路，避免无凭据场景浪费 3 次重试
@@ -1148,7 +1155,7 @@ function Start-Download {
                     Write-Log "    × [$id] 下载失败（已重试 $maxRetry 次）"
                 }
 
-                $tailLines = ($output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join " | "
+                $tailLines = ($displayOutput -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join " | "
                 if ($tailLines) { Write-Log "    最后输出：$tailLines" }
 
                 if ($batchNo -eq 1) {
@@ -1170,12 +1177,14 @@ function Start-Download {
                     $adv = Get-FailureAdvice $r
                     if ($adv) { Write-Log ("    → [{0}] {1}" -f $r, $adv) }
                 }
-                $steamLogDir = Join-Path ([System.IO.Path]::GetDirectoryName($cfg.SteamCmd)) 'logs'
+                $steamLogDir = [System.IO.Path]::GetDirectoryName($cfg.SteamCmd)
+                if ([string]::IsNullOrEmpty($steamLogDir)) { $steamLogDir = '.' }
+                $steamLogDir = Join-Path $steamLogDir 'logs'
                 Write-Log "    原始日志：$steamLogDir\console_log.txt / workshop_log.txt"
 
                 if ($failFast) {
                     Write-Log "  → 已设置为「失败即停」，终止后续任务"
-                    if ($failedIds.Count -gt 0) { Write-Log "失败项：$($failedIds -join ', ')" }
+                    if ($failedIds.Count -gt 0) { Write-Log "    失败项：$($failedIds -join ', ')" }
                     Write-Log "===== 已终止：成功 $okCount，失败 $failCount ====="
                     return
                 } else {
@@ -1187,7 +1196,7 @@ function Start-Download {
         if ($cancelled) {
             Write-Log "===== 已取消：成功 $okCount，失败 $failCount ====="
         } else {
-            if ($failedIds.Count -gt 0) { Write-Log "失败项：$($failedIds -join ', ')" }
+            if ($failedIds.Count -gt 0) { Write-Log "    失败项：$($failedIds -join ', ')" }
             Write-Log "===== 全部完成：成功 $okCount，失败 $failCount ====="
         }
         } catch {
@@ -1292,7 +1301,7 @@ $btnGo.Add_Click({
     $sync.Running  = $true
     $modeText = if ($rbStop.Checked) { "失败即停" } else { "跳过失败继续" }
     $loginDesc = if ($Cfg.SteamUser) { "用户名 $($Cfg.SteamUser)" } else { '匿名' }
-    [void]$sync.Log.Add("[系统] 环境：v$AppVersion | SteamCMD：$($Cfg.SteamCmd) | 登录：$loginDesc | 安装目录：$($Cfg.InstallDir)")
+    [void]$sync.Log.Add("[系统] 环境：v$AppVersion | SteamCMD：$($Cfg.SteamCmd) | 登录：$loginDesc | 安装目录：$($Cfg.InstallDir) | 每批：$BatchSize")
     [void]$sync.Log.Add("[系统] 游戏：$($gameCfg.Name) | 识别到 $($ids.Count) 个 Mod ID | 模式：$modeText")
     Start-Download -Ids $ids
     $btnStop.Enabled = $true
@@ -1301,7 +1310,7 @@ $btnGo.Add_Click({
 $btnStop.Add_Click({
     if (-not $sync.Running) { return }
     $sync.Cancel = $true
-    [void]$sync.Log.Add("[系统] 已请求停止：当前批次跑完后取消后续下载")
+    [void]$sync.Log.Add("[系统] 已请求停止：正在终止当前 SteamCMD 进程并停止后续批次")
 })
 
 $btnImport.Add_Click({
