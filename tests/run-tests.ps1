@@ -82,6 +82,9 @@ Test-ReasonCase "ERROR! Download item 2009463077 failed (Failure)." '2009463077'
 Test-ReasonCase "ERROR! Download item 2009463077 failed (No subscription)." '2009463077' 'No subscription' 'No subscription 行'
 Test-ReasonCase "Success. Downloaded item 2009463077 from workshop" '2009463077' '' '无 failed 行 → 空串'
 Test-ReasonCase "ERROR! Download item 9999999999 failed (Timeout)." '2009463077' '' '其他 id 的行不误配'
+Test-ReasonCase "Logging in user 'x' to Steam Public...FAILED (Rate Limit Exceeded)." '2009463077' 'Rate Limit Exceeded' 'Rate Limit 登录行兜底 → Rate Limit Exceeded'
+Test-ReasonCase "Logging in user 'x' to Steam Public...FAILED (Rate Limit Exceeded).`nSuccess. Downloaded item 2009463077 from workshop" '2009463077' '' 'Rate Limit 但有 Success 行 → 空串'
+Test-ReasonCase "Logging in user 'x' to Steam Public...FAILED (Rate Limit Exceeded).`nSuccess. Downloaded item 20094630770 from workshop" '2009463077' 'Rate Limit Exceeded' 'Rate Limit + 前缀相同其他 id 不算本项成功'
 
 # ---------------- Get-RetryDelayMs ----------------
 Write-Host '== Get-RetryDelayMs =='
@@ -98,6 +101,7 @@ function Test-DelayCase([string]$Reason, [int]$Attempt, [int]$Expected, $Name) {
 Test-DelayCase 'Timeout' 1 500 'Timeout,1 → 500'
 Test-DelayCase 'timeout' 3 500 'Timeout 忽略大小写'
 Test-DelayCase 'No subscription' 1 -1 'No subscription,1 → -1（不重试）'
+Test-DelayCase 'Rate Limit Exceeded' 1 -1 'Rate Limit,1 → -1（不重试）'
 Test-DelayCase 'Failure' 1 3000 'Failure,1 → 3000'
 Test-DelayCase 'Failure' 2 6000 'Failure,2 → 6000'
 Test-DelayCase 'Failure' 3 12000 'Failure,3 → 12000'

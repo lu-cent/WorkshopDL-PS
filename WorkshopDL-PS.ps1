@@ -185,13 +185,20 @@ function Get-WorkshopFailureReason([string]$LogText, [string]$ItemId) {
     $pattern = 'Download item\s+' + [regex]::Escape($ItemId) + '\s+failed\s*\(([^)]+)\)'
     $m = [regex]::Match($LogText, $pattern)
     if ($m.Success) { return $m.Groups[1].Value }
+    # Rate Limit 兜底：登录限流通常只出现在登录行 "FAILED (Rate Limit Exceeded)"，不会产生 Download item 行；
+    # 本项无 Success 行时按限流分类（调用方只对未成功项调用），避免误判 Unknown 后反复重试
+    if ($LogText -match 'Rate Limit Exceeded') {
+        $okPattern = 'Success\.\s*Downloaded item\s+' + [regex]::Escape($ItemId) + '(?!\d)'
+        if ($LogText -notmatch $okPattern) { return 'Rate Limit Exceeded' }
+    }
     return ''
 }
 
 # 分类退避：Timeout → 500ms（重试续用缓存，部分下载不丢）；
-# No subscription → -1（不重试）；其余指数退避 3000*2^(Attempt-1)，封顶 12000ms。
+# Rate Limit / No subscription → -1（不重试）；其余指数退避 3000*2^(Attempt-1)，封顶 12000ms。
 function Get-RetryDelayMs([string]$Reason, [int]$Attempt) {
     if ($Reason -match 'Timeout') { return 500 }
+    if ($Reason -match 'Rate Limit') { return -1 }
     if ($Reason -match 'No subscription') { return -1 }
     $delay = 3000 * [Math]::Pow(2, $Attempt - 1)
     return [int][Math]::Min($delay, 12000)
@@ -523,6 +530,8 @@ $sync.AppId    = ""
 $sync.FailFast = $true
 $sync.Cancel   = $false
 $sync.Pids     = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+$sync.StallLimitSec = 600
+$sync.CapSec        = 7200
 if ($script:ConfigLoadError) {
     [void]$sync.Log.Add("[系统] 配置文件损坏，已备份为 config.json.corrupt 并恢复默认：$script:ConfigLoadError")
 }
@@ -724,6 +733,145 @@ function Start-Download {
             return '"' + $s + '"'
         }
 
+        # 看门狗轮询：500ms 轮询替代无限 WaitForExit；返回终止原因（''=自然退出；Cancel/AuthPrompt/Stall/Cap）
+        # 取消 / 密码提示 / 长时间停滞 / 超上限 → 返回原因由调用方终止 SteamCMD，消除隐藏窗口等待输入的永久挂起
+        function Watch-SteamCmdProcess([System.Diagnostics.Process]$Proc, [string]$ConsoleLogPath, [long]$ConsoleLogStart) {
+            $stallLimitSec = 600
+            if ($null -ne $sync.StallLimitSec) { $stallLimitSec = [double]$sync.StallLimitSec }
+            $capSec = 7200
+            if ($null -ne $sync.CapSec) { $capSec = [double]$sync.CapSec }
+            $startUtc     = [DateTime]::UtcNow
+            $lastProgress = $startUtc
+            $lastOutLen   = 0
+            $lastFsBytes  = 0
+            $lastLogLen   = $ConsoleLogStart
+            $pollCount    = 0
+            $killReason   = ''
+            while (-not $Proc.HasExited) {
+                if ($sync.Cancel) { $killReason = 'Cancel'; break }
+                $nowUtc = [DateTime]::UtcNow
+                if (($nowUtc - $startUtc).TotalSeconds -gt $capSec) { $killReason = 'Cap'; break }
+                $outLen = 0
+                try { $outLen = (Get-Item -LiteralPath $tempOut -ErrorAction Stop).Length } catch { }
+                # 源①：重定向 stdout 尾部（运行中并发读，FileShare.ReadWrite）
+                $tail = ''
+                $fsOut = $null
+                $srOut = $null
+                try {
+                    $fsOut = [System.IO.File]::Open($tempOut, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    $srOut = New-Object System.IO.StreamReader($fsOut)
+                    $allOut = $srOut.ReadToEnd()
+                    if ($allOut) {
+                        if ($allOut.Length -gt 4096) { $tail = $allOut.Substring($allOut.Length - 4096) } else { $tail = $allOut }
+                    }
+                } catch {
+                } finally {
+                    if ($srOut) { try { $srOut.Dispose() } catch { } }
+                    if ($fsOut) { try { $fsOut.Dispose() } catch { } }
+                }
+                # 源②：<steamcmd 目录>\logs\console_log.txt 本次启动偏移之后的新增尾部（最多 8KB）
+                try {
+                    if (Test-Path -LiteralPath $ConsoleLogPath) {
+                        $logLen = [long](Get-Item -LiteralPath $ConsoleLogPath -ErrorAction Stop).Length
+                        if ($logLen -gt $lastLogLen) {
+                            $readFrom = [Math]::Max($ConsoleLogStart, $logLen - 8192)
+                            $readLen = [int]($logLen - $readFrom)
+                            if ($readLen -gt 0) {
+                                $fsLog = $null
+                                try {
+                                    $fsLog = [System.IO.File]::Open($ConsoleLogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                                    [void]$fsLog.Seek($readFrom, [System.IO.SeekOrigin]::Begin)
+                                    $bufLog = New-Object byte[] $readLen
+                                    $gotLog = $fsLog.Read($bufLog, 0, $readLen)
+                                    if ($gotLog -gt 0) { $tail += "`n" + [System.Text.Encoding]::UTF8.GetString($bufLog, 0, $gotLog) }
+                                } finally {
+                                    if ($fsLog) { try { $fsLog.Dispose() } catch { } }
+                                }
+                            }
+                            $lastLogLen = $logLen
+                        }
+                    }
+                } catch { }
+                if ($tail) {
+                    # 匹配前剥 ANSI 转义（否则颜色码会打断提示串）
+                    $cleanTail = [regex]::Replace($tail, '\x1b\[[0-9;?]*[A-Za-z]', '')
+                    if ($cleanTail -match 'password:|Steam Guard|Two-factor|enter the code|Cached credentials not found') {
+                        $killReason = 'AuthPrompt'; break
+                    }
+                }
+                $fsBytes = $lastFsBytes
+                if ($outLen -eq $lastOutLen -and ($pollCount % 10) -eq 0) {
+                    # 输出停滞时才查磁盘进展（每 5s 一次），避免频繁枚举大目录
+                    $fsBytes = 0
+                    foreach ($wid in $pending) {
+                        $wp = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$wid"
+                        if (Test-Path -LiteralPath $wp) {
+                            $sum = (Get-ChildItem -LiteralPath $wp -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+                            if ($sum) { $fsBytes += [long]$sum }
+                        }
+                    }
+                    $dl = Join-Path $cfg.InstallDir 'steamapps\downloading'
+                    if (Test-Path -LiteralPath $dl) {
+                        $sum = (Get-ChildItem -LiteralPath $dl -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+                        if ($sum) { $fsBytes += [long]$sum }
+                    }
+                }
+                if ($outLen -ne $lastOutLen -or $fsBytes -ne $lastFsBytes) {
+                    $lastProgress = $nowUtc
+                    $lastOutLen = $outLen
+                    $lastFsBytes = $fsBytes
+                }
+                if (($nowUtc - $lastProgress).TotalSeconds -gt $stallLimitSec) { $killReason = 'Stall'; break }
+                $pollCount++
+                # 500ms 分 5 段睡眠并每 100ms 查取消：停止按钮 ≤0.1s 生效，其余检测保持 500ms 轮询
+                for ($sleepStep = 0; $sleepStep -lt 5; $sleepStep++) {
+                    Start-Sleep -Milliseconds 100
+                    if ($sync.Cancel) { break }
+                }
+            }
+            return $killReason
+        }
+
+        # 看门狗树杀：taskkill /f /t（最多等 200ms）→ 未完成则按完整路径 + 启动时间清扫同二进制进程 → 根进程 Kill
+        # 本机实测 taskkill 启动+收尾可达 0.4–1.3s，有界等待以满足「停止即时生效」（harness ≤2.5s 门限）
+        function Stop-SteamCmdTree([System.Diagnostics.Process]$Proc) {
+            if (-not $Proc) { return }
+            $tkProc = $null
+            try {
+                if (-not $Proc.HasExited) {
+                    $tkProc = Start-Process -FilePath 'taskkill.exe' -ArgumentList '/f', '/t', '/pid', $Proc.Id -PassThru -WindowStyle Hidden
+                }
+            } catch { }
+            if ($tkProc) { try { [void]$tkProc.WaitForExit(200) } catch { } }
+            if (-not $Proc.HasExited) {
+                try {
+                    $steamExePath = $null
+                    try { $steamExePath = (Get-Item -LiteralPath $cfg.SteamCmd -ErrorAction Stop).FullName } catch { }
+                    $steamExeName = [System.IO.Path]::GetFileNameWithoutExtension($cfg.SteamCmd)
+                    $procStart = $null
+                    try { $procStart = $Proc.StartTime } catch { }
+                    if ($steamExeName) {
+                        foreach ($sp in @([System.Diagnostics.Process]::GetProcessesByName($steamExeName))) {
+                            try {
+                                if ($sp.Id -ne $Proc.Id -and $steamExePath -and ($sp.MainModule.FileName -ieq $steamExePath)) {
+                                    $spStart = $null
+                                    try { $spStart = $sp.StartTime } catch { }
+                                    # 时间条件：只清扫本次启动及其后创建的进程，避免误杀用户同目录另起的 steamcmd
+                                    if ($procStart -and $spStart -and ($spStart -ge $procStart)) { $sp.Kill() }
+                                }
+                            } catch { }
+                            try { $sp.Dispose() } catch { }
+                        }
+                    }
+                } catch { }
+                try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch { }
+            }
+            if ($tkProc) {
+                try { if (-not $tkProc.HasExited) { $tkProc.Kill(); [void]$tkProc.WaitForExit(500) } } catch { }
+                try { $tkProc.Dispose() } catch { }
+            }
+        }
+
         try {
         $cfg       = $sync.Cfg
         $appId     = $sync.AppId
@@ -774,11 +922,16 @@ function Start-Download {
                 $tempOut = [System.IO.Path]::GetTempFileName()
                 $tempErr = "$tempOut.err"
                 $proc = $null
+                $authBlocked = $false
+                $watchdogTimeout = $false
+                $killReason = ''
                 try {
                     # 合并本批所有待下载 ID，一次 SteamCMD 调用完成下载
                     $loginUser = if ($cfg.SteamUser) { $cfg.SteamUser } else { "anonymous" }
+                    # @NoPromptForPassword：无缓存凭据时立即失败退出而非在隐藏窗口等待密码输入
                     $sargs = @(
                         "+force_install_dir", $cfg.InstallDir,
+                        "+@NoPromptForPassword", "1",
                         "+login", $loginUser
                     )
                     foreach ($id in $pending) {
@@ -787,6 +940,18 @@ function Start-Download {
                     $sargs += "+quit"
                     # 按 Windows 规则转义参数，防止含空格/引号的路径被拆分
                     $quotedArgs = @($sargs | ForEach-Object { ConvertTo-ArgString $_ })
+
+                    # 看门狗信号 3 源②：记录启动前 console_log.txt 长度，轮询时只读本次运行新增的尾部
+                    # （Windows 上 steamcmd 等待密码/Steam Guard 输入时提示可能直写控制台缓冲区，重定向 stdout 看不到）
+                    $steamDir = [System.IO.Path]::GetDirectoryName($cfg.SteamCmd)
+                    if ([string]::IsNullOrEmpty($steamDir)) { $steamDir = '.' }
+                    $consoleLogPath = Join-Path $steamDir 'logs\console_log.txt'
+                    $consoleLogStart = 0
+                    try {
+                        if (Test-Path -LiteralPath $consoleLogPath) {
+                            $consoleLogStart = [long](Get-Item -LiteralPath $consoleLogPath -ErrorAction Stop).Length
+                        }
+                    } catch { }
 
                     # 用 Start-Process 调用，给 SteamCMD 一个独立的隐藏 console
                     # 不用 -Wait：先登记 PID 再等待退出，关窗时才能据此杀掉仍在运行的 SteamCMD
@@ -798,12 +963,47 @@ function Start-Download {
                         -RedirectStandardError $tempErr
                     if ($proc) {
                         [void]$sync.Pids.Add($proc.Id)
-                        $proc.WaitForExit()
+                        # 看门狗：轮询与触发后的 kill 路径全部包在 try 内：
+                        # 内部异常不得逃逸到 worker 外层 catch（否则子进程成孤儿、finally 还 Remove PID、attempt 还被记 EXCEPTION），
+                        # 记录后尽力终止 SteamCMD，后续 output 解析仍按现有路径继续
+                        try {
+                            $killReason = Watch-SteamCmdProcess $proc $consoleLogPath $consoleLogStart
+                            if ($killReason -and $killReason -ne 'Cancel') {
+                                Write-Log "    ⚠ SteamCMD 看门狗触发（$killReason），终止本次尝试"
+                            }
+                            if ($killReason) { Stop-SteamCmdTree $proc }
+                        } catch {
+                            Write-Log "    ⚠ 看门狗内部异常：$($_.Exception.Message)（尝试终止 SteamCMD）"
+                            if ($killReason -ne 'AuthPrompt') { $watchdogTimeout = $true }
+                            try { Stop-SteamCmdTree $proc } catch { try { if (-not $proc.HasExited) { $proc.Kill() } } catch { } }
+                        } finally {
+                            # 有界等待退出（PS 5.1 有 WaitForExit(int) 重载）：确保退出并 flush 重定向缓冲；超时兜底 Kill
+                            try {
+                                if (-not $proc.WaitForExit(5000)) {
+                                    try { $proc.Kill() } catch { }
+                                    try { [void]$proc.WaitForExit(2000) } catch { }
+                                }
+                            } catch { try { $proc.Kill() } catch { } }
+                        }
+                        if ($killReason -eq 'AuthPrompt') { $authBlocked = $true }
+                        elseif ($killReason -eq 'Stall' -or $killReason -eq 'Cap') { $watchdogTimeout = $true }
                     }
                     $output = (Get-Content -LiteralPath $tempOut -Raw -ErrorAction SilentlyContinue)
                     if (-not $output) { $output = "" }
                     $errOut = (Get-Content -LiteralPath $tempErr -Raw -ErrorAction SilentlyContinue)
                     if ($errOut) { $output += "`n" + $errOut }
+                    if ($watchdogTimeout) {
+                        # 看门狗 Kill → 逐项按 Timeout 分类（500ms 快速重试续传），复用现有分类重试
+                        foreach ($id in $pending) { $output += "`nERROR! Download item $id failed (Timeout)." }
+                    }
+                    # 快速登录失败：@NoPromptForPassword 生效时进程自行退出，看门狗可能来不及轮询命中；
+                    # 输出里出现同类提示特征时同样按 AuthPrompt 短路，避免无凭据场景浪费 3 次重试
+                    if (-not $authBlocked -and $output) {
+                        $cleanOut = [regex]::Replace($output, '\x1b\[[0-9;?]*[A-Za-z]', '')
+                        if ($cleanOut -match 'password:|Steam Guard|Two-factor|enter the code|Cached credentials not found') {
+                            $authBlocked = $true
+                        }
+                    }
                 } catch {
                     $output = "EXCEPTION: $_"
                 } finally {
@@ -820,8 +1020,9 @@ function Start-Download {
                 }
 
                 # 方式二：文件系统兜底——仅在最后一次重试后启用，且要求文件数相比下载前确有增加，
-                # 避免把中途失败留下的半成品或历史残留误判为成功
-                if ($attempt -eq $maxRetry) {
+                # 避免把中途失败留下的半成品或历史残留误判为成功；
+                # 看门狗（Stall/Cap）或 Cancel 杀掉的 attempt 不启用（目录有新增文件也不得判 done 假成功）
+                if ($attempt -eq $maxRetry -and -not $watchdogTimeout -and -not $sync.Cancel) {
                     foreach ($id in $pending) {
                         if ($okIds -contains $id) { continue }
                         $checkPath = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
@@ -877,8 +1078,21 @@ function Start-Download {
 
                 if ($pending.Count -eq 0) { break }
 
+                # 取消即时生效：Kill 后直接跳出重试循环，跳过分类退避等待，由循环外「取消归因」结算已取消
+                if ($sync.Cancel) { break }
+
+                if ($authBlocked) {
+                    foreach ($id in $pending) {
+                        $noRetryIds += $id
+                        $failCount++
+                        Write-Log "    × [$id] SteamCMD 在隐藏窗口中请求密码/Steam Guard 验证码：请先在命令行执行 +login 缓存凭据，或留空用户名使用匿名"
+                    }
+                    $pending = @()
+                    break
+                }
+
                 if ($attempt -lt $maxRetry) {
-                    # 按失败原因分类：No subscription 移出重试队列，Timeout 快速续传，其余指数退避
+                    # 按失败原因分类：No subscription / Rate Limit 移出重试队列，Timeout 快速续传，其余指数退避
                     $retryable = @()
                     $delayMs = 0
                     foreach ($id in $pending) {
@@ -887,7 +1101,11 @@ function Start-Download {
                         if ($delay -lt 0) {
                             $noRetryIds += $id
                             $failCount++
-                            Write-Log "    × [$id] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）"
+                            if ($reason -match 'Rate Limit') {
+                                Write-Log "    × [$id] Steam 登录限流（Rate Limit Exceeded）：请停止重试至少 1 小时后再试"
+                            } else {
+                                Write-Log "    × [$id] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）"
+                            }
                         } else {
                             $retryable += $id
                             if ($delay -gt $delayMs) { $delayMs = $delay }
@@ -896,7 +1114,12 @@ function Start-Download {
                     $pending = $retryable
                     if ($pending.Count -eq 0) { break }
                     Write-Log "    第 $attempt 次尝试后仍有 $($pending.Count) 个失败：$($pending -join ', ')，$([Math]::Round($delayMs / 1000.0, 1)) 秒后重试..."
-                    Start-Sleep -Milliseconds $delayMs
+                    # 取消即时生效：退避等待切 100ms 片，取消后立即跳出（非取消路径总等待时长不变）
+                    $waitedMs = 0
+                    while ($waitedMs -lt $delayMs -and -not $sync.Cancel) {
+                        Start-Sleep -Milliseconds 100
+                        $waitedMs += 100
+                    }
                 }
             }
             # ---------- 重试循环结束 ----------
