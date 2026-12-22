@@ -204,6 +204,15 @@ function Get-RetryDelayMs([string]$Reason, [int]$Attempt) {
     return [int][Math]::Min($delay, 12000)
 }
 
+# 失败原因 → 中文解释与建议（纯函数；未知原因返回 ''）
+function Get-FailureAdvice([string]$Reason) {
+    if ($Reason -match 'Timeout') { return '下载超时（网络慢或大文件）：会自动重试并续用已下载缓存；反复超时请检查网络。' }
+    if ($Reason -match 'No subscription' -or $Reason -match 'Failure') { return '需要登录拥有该游戏的 Steam 账号（匿名下载不含该游戏内容）；或条目已私有/下架、AppID 不对。' }
+    if ($Reason -match 'Rate Limit') { return 'Steam 登录限流：停止重试至少 1 小时后再试。' }
+    if ($Reason -match 'Access Denied') { return 'Steam 拒绝访问：检查 SteamCMD 目录权限或残留缓存。' }
+    return ''
+}
+
 
 # ---------------- 全局设置窗口 ----------------
 function Show-GlobalSettingsDialog {
@@ -716,7 +725,7 @@ function Start-Download {
     $ps.Runspace = $rs
     # runspace 与主脚本作用域隔离：分类重试函数定义须对 worker 块可见（单一事实源，定义文本运行时取自主脚本，不复制函数体）。
     # 多语句管道 BeginInvoke 会引擎级死锁（首句跑完、次句永不执行），故合并为单脚本注入；param 必须保持首句
-    $funcDefs = "function Get-WorkshopFailureReason {`n$((Get-Command Get-WorkshopFailureReason).Definition)`n}`nfunction Get-RetryDelayMs {`n$((Get-Command Get-RetryDelayMs).Definition)`n}"
+    $funcDefs = "function Get-WorkshopFailureReason {`n$((Get-Command Get-WorkshopFailureReason).Definition)`n}`nfunction Get-RetryDelayMs {`n$((Get-Command Get-RetryDelayMs).Definition)`n}" + "`nfunction Get-FailureAdvice {`n$((Get-Command Get-FailureAdvice).Definition)`n}"
     $workerText = ({
         param($Ids, $BatchSize)
 
@@ -885,6 +894,7 @@ function Start-Download {
         $globalIdx = 0
         $batchNo   = 0
         $cancelled = $false
+        $failedIds = New-Object System.Collections.Generic.List[string]
 
         while ($globalIdx -lt $total) {
             if ($sync.Cancel) {
@@ -1085,6 +1095,7 @@ function Start-Download {
                     foreach ($id in $pending) {
                         $noRetryIds += $id
                         $failCount++
+                        $failedIds.Add($id)
                         Write-Log "    × [$id] SteamCMD 在隐藏窗口中请求密码/Steam Guard 验证码：请先在命令行执行 +login 缓存凭据，或留空用户名使用匿名"
                     }
                     $pending = @()
@@ -1101,6 +1112,7 @@ function Start-Download {
                         if ($delay -lt 0) {
                             $noRetryIds += $id
                             $failCount++
+                            $failedIds.Add($id)
                             if ($reason -match 'Rate Limit') {
                                 Write-Log "    × [$id] Steam 登录限流（Rate Limit Exceeded）：请停止重试至少 1 小时后再试"
                             } else {
@@ -1132,6 +1144,7 @@ function Start-Download {
             if ($pending.Count -gt 0 -or $noRetryIds.Count -gt 0) {
                 foreach ($id in $pending) {
                     $failCount++
+                    $failedIds.Add($id)
                     Write-Log "    × [$id] 下载失败（已重试 $maxRetry 次）"
                 }
 
@@ -1147,8 +1160,22 @@ function Start-Download {
                     Write-Log "    $($cfg.SteamCmd) +login $($cfg.SteamUser)"
                 }
 
+                # 按原因给出中文解释/建议（去重保序；无原因则跳过），并给出 SteamCMD 原始日志位置
+                $adviceReasons = @()
+                foreach ($id in @($pending + $noRetryIds)) {
+                    $r = Get-WorkshopFailureReason $output $id
+                    if ($r -and ($adviceReasons -notcontains $r)) { $adviceReasons += $r }
+                }
+                foreach ($r in $adviceReasons) {
+                    $adv = Get-FailureAdvice $r
+                    if ($adv) { Write-Log ("    → [{0}] {1}" -f $r, $adv) }
+                }
+                $steamLogDir = Join-Path ([System.IO.Path]::GetDirectoryName($cfg.SteamCmd)) 'logs'
+                Write-Log "    原始日志：$steamLogDir\console_log.txt / workshop_log.txt"
+
                 if ($failFast) {
                     Write-Log "  → 已设置为「失败即停」，终止后续任务"
+                    if ($failedIds.Count -gt 0) { Write-Log "失败项：$($failedIds -join ', ')" }
                     Write-Log "===== 已终止：成功 $okCount，失败 $failCount ====="
                     return
                 } else {
@@ -1160,6 +1187,7 @@ function Start-Download {
         if ($cancelled) {
             Write-Log "===== 已取消：成功 $okCount，失败 $failCount ====="
         } else {
+            if ($failedIds.Count -gt 0) { Write-Log "失败项：$($failedIds -join ', ')" }
             Write-Log "===== 全部完成：成功 $okCount，失败 $failCount ====="
         }
         } catch {
@@ -1263,6 +1291,8 @@ $btnGo.Add_Click({
     $sync.Cancel   = $false
     $sync.Running  = $true
     $modeText = if ($rbStop.Checked) { "失败即停" } else { "跳过失败继续" }
+    $loginDesc = if ($Cfg.SteamUser) { "用户名 $($Cfg.SteamUser)" } else { '匿名' }
+    [void]$sync.Log.Add("[系统] 环境：v$AppVersion | SteamCMD：$($Cfg.SteamCmd) | 登录：$loginDesc | 安装目录：$($Cfg.InstallDir)")
     [void]$sync.Log.Add("[系统] 游戏：$($gameCfg.Name) | 识别到 $($ids.Count) 个 Mod ID | 模式：$modeText")
     Start-Download -Ids $ids
     $btnStop.Enabled = $true

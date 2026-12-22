@@ -109,6 +109,27 @@ Test-DelayCase 'Failure' 4 12000 'Failure,4 → 12000（封顶）'
 Test-DelayCase '' 1 3000 '空原因,1 → 3000'
 Test-DelayCase 'No Connection' 2 6000 'No Connection,2 → 6000'
 
+# ---------------- Get-FailureAdvice ----------------
+Write-Host '== Get-FailureAdvice =='
+
+function Test-AdviceCase([string]$Reason, [string]$Needle, $Name) {
+    $a = ''
+    try { $a = [string](Get-FailureAdvice $Reason) } catch { Assert $false "$Name [异常: $($_.Exception.Message)]"; return }
+    Assert ($a -and $a.Contains($Needle)) $Name
+}
+
+Test-AdviceCase 'Timeout' '超时' 'Timeout → 建议含 超时'
+Test-AdviceCase 'No subscription' '账号' 'No subscription → 建议含 账号'
+Test-AdviceCase 'Failure' '账号' 'Failure → 建议含 账号'
+Test-AdviceCase 'Rate Limit Exceeded' '1 小时' 'Rate Limit → 建议含 1 小时'
+Test-AdviceCase 'Access Denied' '权限' 'Access Denied → 建议非空（含 权限）'
+Assert ([string]::IsNullOrEmpty((Get-FailureAdvice ''))) '空原因 → 空建议'
+Assert ([string]::IsNullOrEmpty((Get-FailureAdvice 'Unknown'))) 'Unknown → 空建议'
+
+# 静态：Get-FailureAdvice 已拼入 worker 注入的 funcDefs
+$ps1Text = [System.IO.File]::ReadAllText($MainScript, [System.Text.Encoding]::UTF8)
+Assert ($ps1Text -match 'Get-Command Get-FailureAdvice') 'funcDefs 注入包含 Get-FailureAdvice'
+
 # ---------------- Normalize-InstallDir ----------------
 Write-Host '== Normalize-InstallDir =='
 

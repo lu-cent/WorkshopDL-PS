@@ -26,7 +26,7 @@ if ($a -lt 0 -or $b -lt 0) { throw 'worker 文本提取失败' }
 $workerText = $src.Substring($a + $sm.Length, $b - ($a + $sm.Length))
 
 # 与 Start-Download 的 funcDefs 保持一致（看门狗逻辑内联于 worker，未新增注入函数）
-$injectNames = @('Get-WorkshopFailureReason','Get-RetryDelayMs')
+$injectNames = @('Get-WorkshopFailureReason','Get-RetryDelayMs','Get-FailureAdvice')
 $funcDefs = ($injectNames | ForEach-Object { "function $_ {`n$((Get-Command $_).Definition)`n}" }) -join "`n"
 $paramLine = 'param($Ids, $BatchSize)'
 $pos = $workerText.IndexOf($paramLine) + $paramLine.Length
@@ -231,6 +231,8 @@ HAssert ($log1 -match '看门狗触发（AuthPrompt）') '1: 日志含 看门狗
 HAssert ($log1 -match '请求密码/Steam Guard') '1: 日志含 请求密码/Steam Guard 指引'
 HAssert ($log1 -match '已终止：成功 0，失败 1') '1: 汇总 成功 0 / 失败 1'
 HAssert ($log1 -notmatch '已重试 3 次') '1: 未浪费 3 次重试'
+HAssert ($log1 -match '原始日志：') '1: 诊断含 原始日志 路径'
+HAssert ($log1 -match '失败项：123456789') '1: 诊断含 失败项 汇总'
 HAssert ($r1.PidsLeft -eq 0) '1: PID 列表已清空'
 $left1 = @(Get-FakeProcs)
 HAssert ($left1.Count -eq 0) '1: 无孤儿假进程'
@@ -265,6 +267,9 @@ HAssert ($log3 -notmatch '看门狗触发（Cap）') '3: 未误触 Cap'
 HAssert ($log3 -match '下载失败（已重试 3 次）') '3: 末轮按已重试 3 次结算'
 HAssert ($log3 -match '已终止：成功 0，失败 1') '3: 汇总 成功 0 / 失败 1'
 HAssert ($log3 -notmatch '下载成功') '3: 无成功误判'
+HAssert ($log3 -match '→ \[Timeout\]') '3: 诊断含 Timeout 原因建议'
+HAssert ($log3 -match '原始日志：') '3: 诊断含 原始日志 路径'
+HAssert ($log3 -match '失败项：123456789') '3: 诊断含 失败项 汇总'
 HAssert ($r3.PidsLeft -eq 0) '3: PID 列表已清空'
 $left3 = @(Get-FakeProcs)
 HAssert ($left3.Count -eq 0) '3: 无孤儿假进程'
