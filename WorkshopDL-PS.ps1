@@ -7,7 +7,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # ---------------- 常量 ----------------
-$AppVersion = "1.0.0"
+$AppVersion = "1.0.1"
 $ConfigDir  = Join-Path $env:APPDATA "WorkshopDL-PS"
 $ConfigPath = Join-Path $ConfigDir "config.json"
 $BatchSize  = 20    # 每次 SteamCMD 调用合并下载的 Mod 数量
@@ -28,7 +28,8 @@ $GamePresets = @(
     @{ AppId="281990"; Name="群星 (Stellaris)";       CopyToMods=$true  },
     @{ AppId="1158310"; Name="十字军之王3";           CopyToMods=$true  },
     @{ AppId="394360"; Name="钢铁雄心4";              CopyToMods=$true  },
-    @{ AppId="244850"; Name="太空工程师";             CopyToMods=$true  }
+    @{ AppId="244850"; Name="太空工程师";             CopyToMods=$true  },
+    @{ AppId="262060"; Name="暗黑地牢 (Darkest Dungeon)"; CopyToMods=$true  }
 )
 
 # ---------------- 配置工具函数 ----------------
@@ -70,18 +71,31 @@ function Get-DefaultConfig {
 }
 
 function Load-Config {
-    if (Test-Path $ConfigPath) {
+    if (Test-Path -LiteralPath $ConfigPath) {
         try {
-            $json = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $json = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $cfg  = ConvertTo-HashtableRecursive $json
-            if (-not $cfg.ContainsKey("Games"))      { $cfg.Games = @{} }
-            if (-not $cfg.ContainsKey("SteamCmd"))   { $cfg.SteamCmd = "" }
-            if (-not $cfg.ContainsKey("SteamUser"))  { $cfg.SteamUser = "" }
-            if (-not $cfg.ContainsKey("InstallDir")) { $cfg.InstallDir = "" }
-            if (-not $cfg.ContainsKey("LastGame"))   { $cfg.LastGame = "" }
+            if ($null -eq $cfg -or $cfg -isnot [hashtable]) { throw '配置根节点不是对象' }
+            if ($cfg.Games -isnot [hashtable]) { $cfg.Games = @{} }
+            foreach ($k in @('SteamCmd','SteamUser','InstallDir','LastGame')) {
+                if ($null -eq $cfg[$k] -or $cfg[$k] -isnot [string]) { $cfg[$k] = '' }
+            }
+            foreach ($k in @($cfg.Games.Keys)) {
+                $g = $cfg.Games[$k]
+                if ($g -isnot [hashtable]) { $cfg.Games.Remove($k); continue }
+                if ($null -eq $g.Name) { $g.Name = '' }
+                if ($g.Name -isnot [string]) { $g.Name = "$($g.Name)" }
+                if ($null -eq $g.ModsDir -or $g.ModsDir -isnot [string]) { $g.ModsDir = '' }
+                # L10：手改字符串 "false" 不得被 [bool] 当真
+                if ($g.CopyToMods -is [string]) { $g.CopyToMods = ($g.CopyToMods -eq 'true') }
+                else { $g.CopyToMods = [bool]$g.CopyToMods }
+            }
             $cfg.InstallDir = Normalize-InstallDir $cfg.InstallDir
             return $cfg
         } catch {
+            # 损坏备份：保留恢复可能，不再静默丢失后被下次 Save 覆盖
+            try { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.corrupt" -Force -ErrorAction Stop } catch { }
+            $script:ConfigLoadError = "$($_.Exception.Message)"
             return Get-DefaultConfig
         }
     }
@@ -89,26 +103,98 @@ function Load-Config {
 }
 
 function Save-Config($cfg) {
-    if (-not (Test-Path $ConfigDir)) {
-        New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $ConfigDir)) {
+        [void][System.IO.Directory]::CreateDirectory($ConfigDir)
     }
-    $cfg | ConvertTo-Json -Depth 10 | Set-Content $ConfigPath -Encoding UTF8
+    $cfg | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
 }
 
 function Normalize-InstallDir([string]$dir) {
-    # SteamCMD 的 +force_install_dir 需要 Steam 根目录，
-    # 若用户误填到 steamapps/... 子路径，自动截断回根目录
+    # SteamCMD 的 +force_install_dir 需要 Steam 根目录。
+    # 若用户粘贴到 steamapps/... 子路径，自动截断回根目录。
     if (-not $dir) { return $dir }
-    $d = $dir.TrimEnd('\', '/')
+    $d = $dir.Trim().TrimEnd('\', '/')
+    if (-not $d) { return '' }
+    # 相对路径解析为绝对路径，避免 force_install_dir 按 SteamCMD CWD 解释
+    try { $d = [System.IO.Path]::GetFullPath($d) } catch { return $dir.Trim() }
+    $d = $d.TrimEnd('\', '/')
     $marker = '\steamapps'
     $idx = $d.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase)
-    if ($idx -gt 0) { return $d.Substring(0, $idx) }
-    return $dir
+    if ($idx -ge 0) {
+        $after = $idx + $marker.Length
+        # marker 后必须是分隔符或结尾，防止 steamapps_backup 误截断
+        if ($after -eq $d.Length -or $d[$after] -eq '\' -or $d[$after] -eq '/') {
+            $root = $d.Substring(0, $idx)
+            if ($root -match '^[A-Za-z]:$') { return $root + '\' }          # C:\steamapps → C:\
+            if ($root -match '^\\\\[^\\]+$') { return $d.Substring(0, $after) } # UNC：steamapps 即共享名，保留 \\srv\steamapps
+            return $root
+        }
+    }
+    return $d
 }
 
 function Test-GlobalConfigComplete($cfg) {
-    return ($cfg.SteamCmd -and (Test-Path $cfg.SteamCmd) -and
-            $cfg.InstallDir -and (Test-Path $cfg.InstallDir) -and $cfg.SteamUser)
+    return ($cfg.SteamCmd -and (Test-Path -LiteralPath $cfg.SteamCmd -PathType Leaf) -and
+            $cfg.InstallDir -and (Test-Path -LiteralPath $cfg.InstallDir -PathType Container))
+}
+
+# ---------------- 纯函数：Mod ID 抽取 ----------------
+# 从任意文本（裸列表 / 创意工坊 URL / SteamCMD 脚本）抽取 Mod ID，去重保序。
+# 固定五步：① filedetails URL 取 id 并剔除整个 URL token；② workshop_download_item
+# 收 ModID（AppID 不收）并置空；③ 工坊主页 URL 仅剔除不收；④ 剩余 \d{6,}
+# 裸数字收入；⑤ 去重保序。纯函数，无副作用，供 tests/run-tests.ps1 覆盖。
+function Extract-ModIds([string]$Text) {
+    $ids  = New-Object System.Collections.Generic.List[string]
+    $work = $Text
+
+    # ① 创意工坊 filedetails URL：取 id，并剔除整个 URL token（含尾随查询参数），
+    #    防止 &searchtext=<数字> 等参数值被第④步误收。token 边界=空白与常见列表分隔符，
+    #    逗号/分号相邻的裸 ID 仍保留给第④步。
+    $reUrl = [regex]'[^\s,;，；、]*filedetails/[^\s,;，；、]*?[?&]id=(\d+)[^\s,;，；、]*'
+    foreach ($m in $reUrl.Matches($work)) { $ids.Add($m.Groups[1].Value) }
+    $work = $reUrl.Replace($work, ' ')
+
+    # ② SteamCMD 脚本行：workshop_download_item <AppID> <ModID>
+    $reCmd = [regex]'workshop_download_item\s+\d+\s+(\d+)'
+    foreach ($m in $reCmd.Matches($work)) { $ids.Add($m.Groups[1].Value) }
+    $work = $reCmd.Replace($work, ' ')
+
+    # ③ 工坊主页 URL（app/<AppID>/workshop/）：仅剔除，防止 AppID 误判为 ModID
+    $work = [regex]::Replace($work, 'steamcommunity\.com/app/\d+\S*', ' ')
+
+    # ④ 剩余裸数字（6 位起）
+    foreach ($m in [regex]::Matches($work, '\d{6,}')) { $ids.Add($m.Value) }
+
+    # ⑤ 去重保序
+    $seen = @{}
+    $out  = New-Object System.Collections.Generic.List[string]
+    foreach ($id in $ids) {
+        if (-not $seen.ContainsKey($id)) {
+            $seen[$id] = $true
+            $out.Add($id)
+        }
+    }
+    return $out.ToArray()
+}
+
+# ---------------- 纯函数：下载失败分类 ----------------
+# 从 SteamCMD stdout 解析指定 ModID 的失败原因：
+# 匹配 "Download item <id> failed (<Reason>)"，无匹配返回 ''。
+function Get-WorkshopFailureReason([string]$LogText, [string]$ItemId) {
+    if ([string]::IsNullOrEmpty($LogText) -or [string]::IsNullOrEmpty($ItemId)) { return '' }
+    $pattern = 'Download item\s+' + [regex]::Escape($ItemId) + '\s+failed\s*\(([^)]+)\)'
+    $m = [regex]::Match($LogText, $pattern)
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+# 分类退避：Timeout → 500ms（重试续用缓存，部分下载不丢）；
+# No subscription → -1（不重试）；其余指数退避 3000*2^(Attempt-1)，封顶 12000ms。
+function Get-RetryDelayMs([string]$Reason, [int]$Attempt) {
+    if ($Reason -match 'Timeout') { return 500 }
+    if ($Reason -match 'No subscription') { return -1 }
+    $delay = 3000 * [Math]::Pow(2, $Attempt - 1)
+    return [int][Math]::Min($delay, 12000)
 }
 
 
@@ -127,7 +213,7 @@ function Show-GlobalSettingsDialog {
 
     $fields = @(
         @{ Key="SteamCmd";   Label="SteamCMD 路径："; IsFile=$true  },
-        @{ Key="SteamUser";  Label="Steam 用户名：";  IsFile=$false },
+        @{ Key="SteamUser";  Label="Steam 用户名（留空匿名）："; IsFile=$false },
         @{ Key="InstallDir"; Label="SteamCMD 目录：";  IsFile=$false }
     )
 
@@ -419,6 +505,12 @@ function Show-ManageGamesDialog {
     [void]$dlg.ShowDialog()
 }
 
+# ---------------- dot-source 守卫 ----------------
+# 被 dot-source（. .\WorkshopDL-PS.ps1）时在此返回：只暴露函数定义，
+# 不加载配置、不构建 UI。供 tests/run-tests.ps1 与 ps2exe 场景使用；
+# 正常双击/命令行运行时 InvocationName 不为 '.'，守卫不生效。
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 # ---------------- 加载配置 ----------------
 $Cfg = Load-Config
 
@@ -429,6 +521,11 @@ $sync.Running  = $false
 $sync.Cfg      = $Cfg
 $sync.AppId    = ""
 $sync.FailFast = $true
+$sync.Cancel   = $false
+$sync.Pids     = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+if ($script:ConfigLoadError) {
+    [void]$sync.Log.Add("[系统] 配置文件损坏，已备份为 config.json.corrupt 并恢复默认：$script:ConfigLoadError")
+}
 
 # ---------------- 主窗口 ----------------
 $form            = New-Object System.Windows.Forms.Form
@@ -490,25 +587,32 @@ $form.Controls.Add($txtInput)
 $btnGo             = New-Object System.Windows.Forms.Button
 $btnGo.Text        = "开始下载"
 $btnGo.Location    = [System.Drawing.Point]::new(12, 210)
-$btnGo.Size        = [System.Drawing.Size]::new(110, 32)
+$btnGo.Size        = [System.Drawing.Size]::new(90, 32)
 $form.Controls.Add($btnGo)
+
+$btnStop           = New-Object System.Windows.Forms.Button
+$btnStop.Text      = "停止"
+$btnStop.Location  = [System.Drawing.Point]::new(112, 210)
+$btnStop.Size      = [System.Drawing.Size]::new(70, 32)
+$btnStop.Enabled   = $false
+$form.Controls.Add($btnStop)
 
 $btnOpen           = New-Object System.Windows.Forms.Button
 $btnOpen.Text      = "打开 Mods 目录"
-$btnOpen.Location  = [System.Drawing.Point]::new(132, 210)
-$btnOpen.Size      = [System.Drawing.Size]::new(130, 32)
+$btnOpen.Location  = [System.Drawing.Point]::new(192, 210)
+$btnOpen.Size      = [System.Drawing.Size]::new(110, 32)
 $form.Controls.Add($btnOpen)
 
 $btnClear          = New-Object System.Windows.Forms.Button
 $btnClear.Text     = "清空日志"
-$btnClear.Location = [System.Drawing.Point]::new(272, 210)
-$btnClear.Size     = [System.Drawing.Size]::new(100, 32)
+$btnClear.Location = [System.Drawing.Point]::new(312, 210)
+$btnClear.Size     = [System.Drawing.Size]::new(80, 32)
 $form.Controls.Add($btnClear)
 
 $btnConfigCurrent  = New-Object System.Windows.Forms.Button
 $btnConfigCurrent.Text = "配置当前游戏"
-$btnConfigCurrent.Location = [System.Drawing.Point]::new(382, 210)
-$btnConfigCurrent.Size = [System.Drawing.Size]::new(130, 32)
+$btnConfigCurrent.Location = [System.Drawing.Point]::new(402, 210)
+$btnConfigCurrent.Size = [System.Drawing.Size]::new(110, 32)
 $form.Controls.Add($btnConfigCurrent)
 
 # 失败策略：单选
@@ -569,6 +673,7 @@ $cmbGame.Add_SelectedIndexChanged({
 # ---------------- 后台下载 ----------------
 $script:Runspace = $null
 $script:PSHandle = $null
+$script:PSInstance = $null
 
 function Start-Download {
     param([string[]]$Ids)
@@ -576,6 +681,10 @@ function Start-Download {
     if ($script:PSHandle -and -not $script:PSHandle.IsCompleted) { return }
 
     # 清理上一次已完成的 runspace/ps，避免句柄与线程泄漏
+    if ($script:PSInstance) {
+        try { $script:PSInstance.Dispose() } catch { }
+        $script:PSInstance = $null
+    }
     if ($script:PSHandle) {
         try { $script:PSHandle.Dispose() } catch { }
         $script:PSHandle = $null
@@ -585,6 +694,9 @@ function Start-Download {
         $script:Runspace = $null
     }
 
+    $rs = $null
+    $ps = $null
+    try {
     $rs = [runspacefactory]::CreateRunspace()
     $rs.ApartmentState = "MTA"
     $rs.ThreadOptions  = "ReuseThread"
@@ -593,7 +705,10 @@ function Start-Download {
 
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
-    [void]$ps.AddScript({
+    # runspace 与主脚本作用域隔离：分类重试函数定义须对 worker 块可见（单一事实源，定义文本运行时取自主脚本，不复制函数体）。
+    # 多语句管道 BeginInvoke 会引擎级死锁（首句跑完、次句永不执行），故合并为单脚本注入；param 必须保持首句
+    $funcDefs = "function Get-WorkshopFailureReason {`n$((Get-Command Get-WorkshopFailureReason).Definition)`n}`nfunction Get-RetryDelayMs {`n$((Get-Command Get-RetryDelayMs).Definition)`n}"
+    $workerText = ({
         param($Ids, $BatchSize)
 
         function Write-Log([string]$msg) {
@@ -609,6 +724,7 @@ function Start-Download {
             return '"' + $s + '"'
         }
 
+        try {
         $cfg       = $sync.Cfg
         $appId     = $sync.AppId
         $failFast  = $sync.FailFast
@@ -620,8 +736,14 @@ function Start-Download {
         $numBatches = [Math]::Ceiling($total / $BatchSize)
         $globalIdx = 0
         $batchNo   = 0
+        $cancelled = $false
 
         while ($globalIdx -lt $total) {
+            if ($sync.Cancel) {
+                Write-Log "已取消，停止后续批次"
+                $cancelled = $true
+                break
+            }
             $batchNo++
             $bStart = $globalIdx
             $bEnd   = [Math]::Min($globalIdx + $BatchSize - 1, $total - 1)
@@ -630,21 +752,28 @@ function Start-Download {
 
             Write-Log "(批次 $batchNo/$numBatches) 下载 $($pending.Count) 个 Mod：$($pending -join ', ')"
 
-            # 记录本批各 ID 下载前的文件数，兜底时对比，避免把残留/半成品误判为成功
-            $baseline = @{}
-            foreach ($id in $pending) {
-                $bp = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
-                $baseline[$id] = if (Test-Path $bp) {
-                    (Get-ChildItem $bp -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
-                } else { 0 }
-            }
-
             $output = ""
+            $noRetryIds = @()
 
             # ---------- 重试循环 ----------
             for ($attempt = 1; $attempt -le $maxRetry; $attempt++) {
+                if ($sync.Cancel) {
+                    Write-Log "已取消，停止后续批次"
+                    $cancelled = $true
+                    break
+                }
+                # 每次 attempt 前重取基线：前几次 attempt 留下的半成品已计入基线，
+                # 兜底只认「本次 attempt 新增」，避免把中途失败的半成品误判为成功
+                $baseline = @{}
+                foreach ($id in $pending) {
+                    $bp = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
+                    $baseline[$id] = if (Test-Path -LiteralPath $bp) {
+                        @(Get-ChildItem -LiteralPath $bp -Recurse -File -ErrorAction SilentlyContinue).Count
+                    } else { 0 }
+                }
                 $tempOut = [System.IO.Path]::GetTempFileName()
                 $tempErr = "$tempOut.err"
+                $proc = $null
                 try {
                     # 合并本批所有待下载 ID，一次 SteamCMD 调用完成下载
                     $loginUser = if ($cfg.SteamUser) { $cfg.SteamUser } else { "anonymous" }
@@ -660,20 +789,27 @@ function Start-Download {
                     $quotedArgs = @($sargs | ForEach-Object { ConvertTo-ArgString $_ })
 
                     # 用 Start-Process 调用，给 SteamCMD 一个独立的隐藏 console
-                    Start-Process -FilePath $cfg.SteamCmd `
+                    # 不用 -Wait：先登记 PID 再等待退出，关窗时才能据此杀掉仍在运行的 SteamCMD
+                    $proc = Start-Process -FilePath $cfg.SteamCmd `
                         -ArgumentList $quotedArgs `
-                        -Wait -PassThru `
+                        -PassThru `
                         -WindowStyle Hidden `
                         -RedirectStandardOutput $tempOut `
-                        -RedirectStandardError $tempErr | Out-Null
-                    $output = (Get-Content $tempOut -Raw -ErrorAction SilentlyContinue)
+                        -RedirectStandardError $tempErr
+                    if ($proc) {
+                        [void]$sync.Pids.Add($proc.Id)
+                        $proc.WaitForExit()
+                    }
+                    $output = (Get-Content -LiteralPath $tempOut -Raw -ErrorAction SilentlyContinue)
                     if (-not $output) { $output = "" }
-                    $errOut = (Get-Content $tempErr -Raw -ErrorAction SilentlyContinue)
+                    $errOut = (Get-Content -LiteralPath $tempErr -Raw -ErrorAction SilentlyContinue)
                     if ($errOut) { $output += "`n" + $errOut }
                 } catch {
                     $output = "EXCEPTION: $_"
                 } finally {
-                    Remove-Item $tempOut, $tempErr -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $tempOut, $tempErr -Force -ErrorAction SilentlyContinue
+                    # 进程已退出即移出列表，避免 PID 复用导致关窗时误杀无关进程
+                    if ($proc) { [void]$sync.Pids.Remove($proc.Id) }
                 }
 
                 # 方式一：输出匹配到 Success，提取每个成功的 ID
@@ -689,8 +825,8 @@ function Start-Download {
                     foreach ($id in $pending) {
                         if ($okIds -contains $id) { continue }
                         $checkPath = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
-                        if (Test-Path $checkPath) {
-                            $fileCount = (Get-ChildItem $checkPath -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
+                        if (Test-Path -LiteralPath $checkPath) {
+                            $fileCount = (Get-ChildItem -LiteralPath $checkPath -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
                             $baseCount = if ($baseline.ContainsKey($id)) { $baseline[$id] } else { 0 }
                             if ($fileCount -gt $baseCount) {
                                 Write-Log "    ⚠ [$id] 输出未捕获，但目录文件数由 $baseCount 增至 $fileCount，视为成功"
@@ -709,14 +845,26 @@ function Start-Download {
                         Write-Log "    √ [$id] 下载成功"
 
                         $src = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
-                        if (Test-Path $src) {
+                        if (Test-Path -LiteralPath $src) {
                             if ($gameCfg.CopyToMods -and $gameCfg.ModsDir) {
                                 $dst = Join-Path $gameCfg.ModsDir $id
-                                if (-not (Test-Path $dst)) {
-                                    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+                                try {
+                                    [void][System.IO.Directory]::CreateDirectory($dst)
+                                    # 管道经 PSPath 绑定 = literal 语义，方括号路径安全（探针 B 实证）
+                                    # -Force 纳入隐藏文件（旧 '*' 通配不含隐藏文件，语义略增强）
+                                    $srcItems = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop)
+                                    if ($srcItems.Count -eq 0) {
+                                        Write-Log "    ⚠ [$id] 源目录为空，未复制任何文件：$src"
+                                    } else {
+                                        $srcItems | Copy-Item -Destination $dst -Recurse -Force -ErrorAction Stop
+                                        $srcCount = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+                                        $dstCount = @(Get-ChildItem -LiteralPath $dst -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+                                        if ($dstCount -lt $srcCount) { throw "复制不完整：源 $srcCount 个文件，目标仅 $dstCount 个" }
+                                        Write-Log "    √ [$id] 已复制到 $($gameCfg.ModsDir)"
+                                    }
+                                } catch {
+                                    Write-Log "    × [$id] 复制到 Mods 目录失败：$($_.Exception.Message)"
                                 }
-                                Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
-                                Write-Log "    √ [$id] 已复制到 $($gameCfg.ModsDir)"
                             } else {
                                 Write-Log "    √ [$id] 已下载到 $src（未复制）"
                             }
@@ -730,13 +878,35 @@ function Start-Download {
                 if ($pending.Count -eq 0) { break }
 
                 if ($attempt -lt $maxRetry) {
-                    Write-Log "    第 $attempt 次尝试后仍有 $($pending.Count) 个失败：$($pending -join ', ')，3 秒后重试..."
-                    Start-Sleep -Seconds 3
+                    # 按失败原因分类：No subscription 移出重试队列，Timeout 快速续传，其余指数退避
+                    $retryable = @()
+                    $delayMs = 0
+                    foreach ($id in $pending) {
+                        $reason = Get-WorkshopFailureReason $output $id
+                        $delay = Get-RetryDelayMs $reason $attempt
+                        if ($delay -lt 0) {
+                            $noRetryIds += $id
+                            $failCount++
+                            Write-Log "    × [$id] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）"
+                        } else {
+                            $retryable += $id
+                            if ($delay -gt $delayMs) { $delayMs = $delay }
+                        }
+                    }
+                    $pending = $retryable
+                    if ($pending.Count -eq 0) { break }
+                    Write-Log "    第 $attempt 次尝试后仍有 $($pending.Count) 个失败：$($pending -join ', ')，$([Math]::Round($delayMs / 1000.0, 1)) 秒后重试..."
+                    Start-Sleep -Milliseconds $delayMs
                 }
             }
             # ---------- 重试循环结束 ----------
 
-            if ($pending.Count -gt 0) {
+            # 末轮 attempt 运行期间收到的取消：归因为「已取消」而非 failFast「已终止」
+            if ($sync.Cancel) { $cancelled = $true }
+
+            if ($cancelled) { break }
+
+            if ($pending.Count -gt 0 -or $noRetryIds.Count -gt 0) {
                 foreach ($id in $pending) {
                     $failCount++
                     Write-Log "    × [$id] 下载失败（已重试 $maxRetry 次）"
@@ -757,7 +927,6 @@ function Start-Download {
                 if ($failFast) {
                     Write-Log "  → 已设置为「失败即停」，终止后续任务"
                     Write-Log "===== 已终止：成功 $okCount，失败 $failCount ====="
-                    $sync.Running = $false
                     return
                 } else {
                     Write-Log "  → 跳过失败的 Mod，继续下一批"
@@ -765,14 +934,38 @@ function Start-Download {
             }
         }
 
-        Write-Log "===== 全部完成：成功 $okCount，失败 $failCount ====="
-        $sync.Running = $false
-    })
+        if ($cancelled) {
+            Write-Log "===== 已取消：成功 $okCount，失败 $failCount ====="
+        } else {
+            Write-Log "===== 全部完成：成功 $okCount，失败 $failCount ====="
+        }
+        } catch {
+            Write-Log "[系统] 下载线程异常：$($_.Exception.Message)"
+        } finally {
+            $sync.Running = $false
+        }
+    }).ToString()
+    $paramLine = 'param($Ids, $BatchSize)'
+    $pos = $workerText.IndexOf($paramLine) + $paramLine.Length
+    if ($pos -lt $paramLine.Length) { throw 'worker param line not found' }
+    $combined = $workerText.Substring(0, $pos) + "`n" + $funcDefs + "`n" + $workerText.Substring($pos)
+    [void]$ps.AddScript($combined)
     [void]$ps.AddArgument($Ids)
     [void]$ps.AddArgument($BatchSize)
 
     $script:Runspace = $rs
+    $script:PSInstance = $ps
     $script:PSHandle = $ps.BeginInvoke()
+    } catch {
+        # 启动失败：释放已建资源并复位运行态，避免 UI 永卡「下载中...」；错误照常上抛暴露
+        if ($ps) { try { $ps.Dispose() } catch { } }
+        if ($rs) { try { $rs.Dispose() } catch { } }
+        $script:PSInstance = $null
+        $script:Runspace   = $null
+        $sync.Running = $false
+        [void]$sync.Log.Add("[系统] 下载启动失败：$_")
+        throw
+    }
 }
 
 # ---------------- 定时刷新日志 ----------------
@@ -792,12 +985,24 @@ $timer.Add_Tick({
         $txtLog.SelectionStart = $txtLog.Text.Length
         $txtLog.ScrollToCaret()
     }
+    # 兜底：后台管道错误流表面化（仅在管道完成后读取，避免与 worker 并发写竞态）
+    if ($script:PSInstance -and $script:PSHandle -and $script:PSHandle.IsCompleted) {
+        try {
+            $errCol = $script:PSInstance.Streams.Error
+            if ($errCol.Count -gt 0) {
+                foreach ($e in @($errCol)) { [void]$sync.Log.Add("[系统] 后台错误：$e") }
+                $errCol.Clear()
+            }
+        } catch { }
+    }
     if ($sync.Running) {
         $btnGo.Enabled = $false
         $btnGo.Text    = "下载中..."
+        $btnStop.Enabled = $true
     } else {
         $btnGo.Enabled = $true
         $btnGo.Text    = "开始下载"
+        $btnStop.Enabled = $false
     }
 })
 $timer.Start()
@@ -823,8 +1028,7 @@ $btnGo.Add_Click({
         return
     }
 
-    $ids = [regex]::Matches($txtInput.Text, '\d{6,}') |
-           ForEach-Object { $_.Value } | Select-Object -Unique
+    $ids = @(Extract-ModIds $txtInput.Text)
 
     if (-not $ids -or $ids.Count -eq 0) {
         [System.Windows.Forms.MessageBox]::Show("没有识别到有效的 Mod ID")
@@ -833,10 +1037,18 @@ $btnGo.Add_Click({
 
     $sync.AppId    = $appId
     $sync.FailFast = $rbStop.Checked
+    $sync.Cancel   = $false
     $sync.Running  = $true
     $modeText = if ($rbStop.Checked) { "失败即停" } else { "跳过失败继续" }
     [void]$sync.Log.Add("[系统] 游戏：$($gameCfg.Name) | 识别到 $($ids.Count) 个 Mod ID | 模式：$modeText")
     Start-Download -Ids $ids
+    $btnStop.Enabled = $true
+})
+
+$btnStop.Add_Click({
+    if (-not $sync.Running) { return }
+    $sync.Cancel = $true
+    [void]$sync.Log.Add("[系统] 已请求停止：当前批次跑完后取消后续下载")
 })
 
 $btnImport.Add_Click({
@@ -853,14 +1065,7 @@ $btnImport.Add_Click({
             return
         }
 
-        $m = [regex]::Matches($content, 'workshop_download_item\s+\d+\s+(\d{6,})')
-        if ($m.Count -gt 0) {
-            $ids = $m | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
-            [void]$sync.Log.Add("[系统] 识别为 SteamCMD 脚本格式")
-        } else {
-            $ids = [regex]::Matches($content, '\d{6,}') | ForEach-Object { $_.Value } | Select-Object -Unique
-            [void]$sync.Log.Add("[系统] 识别为纯 ID 列表格式")
-        }
+        $ids = @(Extract-ModIds $content)
 
         if (-not $ids -or $ids.Count -eq 0) {
             [System.Windows.Forms.MessageBox]::Show("文件中没有找到有效的 Mod ID")
@@ -887,9 +1092,9 @@ $btnOpen.Add_Click({
     if (-not $cmbGame.SelectedItem) { return }
     $appId   = $cmbGame.SelectedItem.AppId
     $gameCfg = $Cfg.Games[$appId]
-    if ($gameCfg.ModsDir -and (Test-Path $gameCfg.ModsDir)) {
+    if ($gameCfg.ModsDir -and (Test-Path -LiteralPath $gameCfg.ModsDir)) {
         Start-Process explorer.exe $gameCfg.ModsDir
-    } elseif ($Cfg.InstallDir -and (Test-Path $Cfg.InstallDir)) {
+    } elseif ($Cfg.InstallDir -and (Test-Path -LiteralPath $Cfg.InstallDir)) {
         Start-Process explorer.exe $Cfg.InstallDir
     } else {
         [System.Windows.Forms.MessageBox]::Show("目录尚未配置")
@@ -907,7 +1112,7 @@ $btnGlobalSettings.Add_Click({
     if ($newCfg) {
         $Cfg.SteamCmd   = $newCfg.SteamCmd
         $Cfg.SteamUser  = $newCfg.SteamUser
-        $Cfg.InstallDir = $newCfg.InstallDir
+        $Cfg.InstallDir = Normalize-InstallDir $newCfg.InstallDir
         Save-Config $Cfg
         $sync.Cfg = $Cfg
         [void]$sync.Log.Add("[系统] 全局配置已保存")
@@ -991,7 +1196,7 @@ if (-not (Test-GlobalConfigComplete $Cfg)) {
     if ($newCfg) {
         $Cfg.SteamCmd   = $newCfg.SteamCmd
         $Cfg.SteamUser  = $newCfg.SteamUser
-        $Cfg.InstallDir = $newCfg.InstallDir
+        $Cfg.InstallDir = Normalize-InstallDir $newCfg.InstallDir
         Save-Config $Cfg
         $sync.Cfg = $Cfg
     } else {
@@ -1005,11 +1210,41 @@ if (-not (Test-GlobalConfigComplete $Cfg)) {
 [void]$form.ShowDialog()
 
 # ---------------- 清理 ----------------
+# 关窗优雅退出：先请求取消并终止仍在运行的 SteamCMD 子进程，再释放后台资源
+$sync.Cancel = $true
+# 以配置 SteamCmd 全路径为准（支持改名副本）；路径不可读时退回进程名匹配保持旧行为
+$cfgSteamCmd = $null
+try { if ($Cfg.SteamCmd) { $cfgSteamCmd = [System.IO.Path]::GetFullPath($Cfg.SteamCmd) } } catch { }
+foreach ($procId in $sync.Pids.ToArray()) {
+    try {
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($p -and -not $p.HasExited) {
+            $isOurs = $false
+            $pPath = $null
+            try { $pPath = $p.Path } catch { }
+            if ($pPath -and $cfgSteamCmd) {
+                $isOurs = [string]::Equals($pPath, $cfgSteamCmd, [System.StringComparison]::OrdinalIgnoreCase)
+            } else {
+                $isOurs = ($p.ProcessName -like 'steamcmd*')
+            }
+            if ($isOurs) {
+                # -InputObject 经已打开句柄杀进程，封死 HasExited→kill 之间的 PID 复用 TOCTOU
+                Stop-Process -InputObject $p -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+}
 $timer.Stop()
 $timer.Dispose()
 if ($script:PSHandle) {
+    # 给后台循环一个短暂的自行退出窗口（Cancel 已置位、SteamCMD 已被终止）
+    try { [void]$script:PSHandle.AsyncWaitHandle.WaitOne(2000) } catch { }
     try { $script:PSHandle.AsyncWaitHandle.Close() } catch { }
     try { $script:PSHandle.Dispose() } catch { }
+}
+if ($script:PSInstance) {
+    try { $script:PSInstance.Stop() } catch { }
+    try { $script:PSInstance.Dispose() } catch { }
 }
 if ($script:Runspace) {
     try { $script:Runspace.Close() } catch { }
