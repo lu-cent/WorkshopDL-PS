@@ -8,6 +8,7 @@
 #  单 AddScript + BeginInvoke（禁 Invoke/AddStatement）。
 # ============================================================
 $ErrorActionPreference = 'Stop'
+$env:WDL_LANG = 'zh'   # i18n：本 harness 断言中文日志，显式锁定 zh（与 CI/系统区域无关）
 $script:HTotal = 0; $script:HFailed = 0
 function HAssert($Cond, $Name) {
     $script:HTotal++
@@ -26,7 +27,7 @@ if ($a -lt 0 -or $b -lt 0) { throw 'worker 文本提取失败' }
 $workerText = $src.Substring($a + $sm.Length, $b - ($a + $sm.Length))
 
 # 与 Start-Download 的 funcDefs 保持一致（看门狗逻辑内联于 worker，未新增注入函数）
-$injectNames = @('Get-WorkshopFailureReason','Get-RetryDelayMs','Get-FailureAdvice')
+$injectNames = @('Get-WorkshopFailureReason','Get-RetryDelayMs','Get-FailureAdvice','T')
 $funcDefs = ($injectNames | ForEach-Object { "function $_ {`n$((Get-Command $_).Definition)`n}" }) -join "`n"
 $paramLine = 'param($Ids, $BatchSize)'
 $pos = $workerText.IndexOf($paramLine) + $paramLine.Length
@@ -161,6 +162,7 @@ function Run-Worker([string]$Mode, [string[]]$Ids, [int]$CancelAfterMs, [double]
     $installDir = Join-Path $td 'install'
     [void][System.IO.Directory]::CreateDirectory($installDir)
     $sync = [hashtable]::Synchronized(@{})
+    $sync.En       = @{}   # 显式 zh：worker 内 T 返回原文（不翻译）
     $sync.Log      = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
     $sync.Pids     = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
     $sync.Cfg      = @{ SteamCmd = $fakeExe; SteamUser = ''; InstallDir = $installDir

@@ -12,25 +12,192 @@ $ConfigDir  = Join-Path $env:APPDATA "WorkshopDL-PS"
 $ConfigPath = Join-Path $ConfigDir "config.json"
 $BatchSize  = 20    # 每次 SteamCMD 调用合并下载的 Mod 数量
 
+# ---------------- 界面语言（i18n）：解析 + 英中词典 + T ----------------
+# 纯函数：WDL_LANG 环境变量优先（显式覆盖），否则按系统 UI 语言（zh* → zh，其余 → en）。
+function Resolve-UiLang {
+    param([string]$EnvLang, [string]$UiCulture)
+    $e = "$EnvLang".Trim().ToLower()
+    if ($e -eq 'zh' -or $e -eq 'zh-cn' -or $e -eq 'zh-hans') { return 'zh' }
+    if ($e -eq 'en' -or $e -eq 'en-us' -or $e -eq 'en-gb') { return 'en' }
+    if ("$UiCulture".Trim().ToLower() -like 'zh*') { return 'zh' }
+    return 'en'
+}
+$Lang = Resolve-UiLang $env:WDL_LANG ([System.Globalization.CultureInfo]::CurrentUICulture.Name)
+
+# 英中词典：key = 中文原文（zh 时 T 原样返回 key，保证中文输出与旧版完全一致），value = 英文。
+# 仅英文；zh 下不查表。worker runspace 无 $script:EnTable/$Lang，改由 $sync.En 驱动（见 T）。
+$script:EnTable = @{
+    '    × [{0}] Steam 登录限流（Rate Limit Exceeded）：请停止重试至少 1 小时后再试' = '    × [{0}] Steam login rate limited (Rate Limit Exceeded): stop retrying for at least 1 hour before trying again'
+    '    × [{0}] SteamCMD 在隐藏窗口中请求密码/Steam Guard 验证码：请先在命令行执行 +login 缓存凭据，或留空用户名使用匿名' = '    × [{0}] SteamCMD is asking for a password / Steam Guard code in a hidden window: run +login in a console first to cache credentials, or leave the username blank to use anonymous access'
+    '    × [{0}] 下载失败（已重试 {1} 次）' = '    × [{0}] download failed (after {1} attempts)'
+    '    × [{0}] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）' = '    × [{0}] download failed: an account that owns the game is required (some games are anonymous-only; try leaving the username blank)'
+    '    × [{0}] 复制到 Mods 目录失败：{1}' = '    × [{0}] failed to copy to Mods folder: {1}'
+    '    √ [{0}] 下载成功' = '    √ [{0}] downloaded successfully'
+    '    √ [{0}] 已下载到 {1}（未复制）' = '    √ [{0}] downloaded to {1} (not copied)'
+    '    √ [{0}] 已复制到 {1}' = '    √ [{0}] copied to {1}'
+    '    √ 第 {0} 次尝试成功：{1}' = '    √ Succeeded on attempt {0}: {1}'
+    '    ⚠ SteamCMD 看门狗触发（{0}），终止本次尝试' = '    ⚠ SteamCMD watchdog triggered ({0}), aborting this attempt'
+    '    ⚠ [{0}] 下载标记成功但目录不存在，检查 {1}' = '    ⚠ [{0}] marked as downloaded but directory is missing; check {1}'
+    '    ⚠ [{0}] 源目录为空，未复制任何文件：{1}' = '    ⚠ [{0}] source directory is empty; nothing copied: {1}'
+    '    ⚠ [{0}] 输出未捕获，但目录文件数由 {1} 增至 {2}，视为成功' = '    ⚠ [{0}] output not captured, but file count grew from {1} to {2}; treating as success'
+    '    ⚠ 看门狗内部异常：{0}（尝试终止 SteamCMD）' = '    ⚠ Watchdog internal error: {0} (attempting to stop SteamCMD)'
+    '    原始日志：{0}\console_log.txt / workshop_log.txt' = '    SteamCMD logs: {0}\console_log.txt / workshop_log.txt'
+    '    失败项：{0}' = '    failed: {0}'
+    '    最后输出：{0}' = '    Last output: {0}'
+    '    第 {0} 次尝试后仍有 {1} 个失败：{2}，{3} 秒后重试...' = '    After attempt {0}, {1} still failing: {2}; retrying in {3}s...'
+    '  1. 该游戏不支持匿名下载（需要拥有游戏）' = '  1. This game does not support anonymous downloads (an account that owns the game is required)'
+    '  2. Mod ID 无效或已被删除' = '  2. The Mod ID is invalid or has been deleted'
+    '  3. 网络问题，或 SteamCMD 凭据失效' = '  3. Network problem, or SteamCMD credentials are invalid'
+    '  → 已设置为「失败即停」，终止后续任务' = '  → "Stop on failure" is enabled; stopping remaining tasks'
+    '  → 跳过失败的 Mod，继续下一批' = '  → Skipping failed mods; continuing with the next batch'
+    '  可能原因：' = '  Possible causes:'
+    '  如需账号登录，请先在命令行执行：' = '  To sign in with an account, run this in a console first:'
+    '(批次 {0}/{1}) 下载 {2} 个 Mod：{3}' = '(Batch {0}/{1}) Downloading {2} mod(s): {3}'
+    '(请选择)' = '(select)'
+    '===== 全部完成：成功 {0}，失败 {1} =====' = '===== All done: {0} succeeded, {1} failed ====='
+    '===== 已取消：成功 {0}，失败 {1} =====' = '===== Canceled: {0} succeeded, {1} failed ====='
+    '===== 已终止：成功 {0}，失败 {1} =====' = '===== Stopped: {0} succeeded, {1} failed ====='
+    'AppID 和游戏名称不能为空' = 'AppID and game name are required'
+    'AppID 必须是纯数字' = 'AppID must contain digits only'
+    'AppID 非法（应为纯数字）：{0}' = 'Invalid AppID (must be numeric): {0}'
+    'Mods 目录' = 'Mods folder'
+    'Mods 目录：' = 'Mods folder:'
+    'Steam 拒绝访问：检查 SteamCMD 目录权限或残留缓存。' = 'Steam denied access: check SteamCMD directory permissions or leftover cached credentials.'
+    'Steam 用户名（留空匿名）：' = 'Steam user (blank=anon):'
+    'Steam 登录限流：停止重试至少 1 小时后再试。' = 'Steam login is rate limited: stop retrying for at least 1 hour before trying again.'
+    'SteamCMD 目录：' = 'Steam directory:'
+    'SteamCMD 路径：' = 'SteamCMD path:'
+    'WorkshopDL-PS v{0} - Steam 创意工坊下载器' = 'WorkshopDL-PS v{0} - Steam Workshop Downloader'
+    '[系统] 下载启动失败：{0}' = '[system] Failed to start download: {0}'
+    '[系统] 下载线程异常：{0}' = '[system] Download thread error: {0}'
+    '[系统] 从 {0} 导入了 {1} 个 Mod ID' = '[system] Imported {1} Mod ID(s) from {0}'
+    '[系统] 全局配置已保存' = '[system] Global settings saved'
+    '[系统] 后台错误：{0}' = '[system] Background error: {0}'
+    '[系统] 已保存 {0} 的配置' = '[system] Saved settings for {0}'
+    '[系统] 已请求停止：正在终止当前 SteamCMD 进程并停止后续批次' = '[system] Stop requested: terminating the current SteamCMD process and stopping further batches'
+    '[系统] 游戏：{0} | 识别到 {1} 个 Mod ID | 模式：{2}' = '[system] Game: {0} | {1} Mod ID(s) detected | Mode: {2}'
+    '[系统] 环境：v{0} | SteamCMD：{1} | 登录：{2} | 安装目录：{3} | 每批：{4}' = '[system] Environment: v{0} | SteamCMD: {1} | Login: {2} | Install dir: {3} | Batch size: {4}'
+    '[系统] 配置文件损坏，已备份为 config.json.corrupt 并恢复默认：{0}' = '[system] Config file is corrupt; backed up to config.json.corrupt and restored defaults: {0}'
+    '[系统] 首次运行，请先完成全局设置' = '[system] First run: complete global settings first'
+    '{0}  ⚠ 未配置 Mods 目录' = '{0}  ⚠ Mods folder not configured'
+    '下载中...' = 'Downloading...'
+    '下载后自动复制到 Mods 目录' = 'Copy to Mods folder after download'
+    '下载超时（网络慢或大文件）：会自动重试并续用已下载缓存；反复超时请检查网络。' = 'Download timed out (slow network or large file): it will retry and reuse cached partial downloads; if it keeps timing out, check your network.'
+    '从文件导入' = 'Import from file'
+    '从预设选择：' = 'Preset:'
+    '保存' = 'Save'
+    '保存修改' = 'Save changes'
+    '停止' = 'Stop'
+    '全局设置' = 'Global settings'
+    '全局设置 - WorkshopDL-PS v{0}' = 'Global settings - WorkshopDL-PS v{0}'
+    '关闭' = 'Close'
+    '删除选中' = 'Delete selected'
+    '匿名' = 'anonymous'
+    '取消' = 'Cancel'
+    '复制不完整：源 {0} 个文件，目标仅 {1} 个' = 'Incomplete copy: source has {0} file(s), destination only {1}'
+    '失败即停' = 'Stop on failure'
+    '已取消，停止后续批次' = 'Canceled, stopping further batches'
+    '开始下载' = 'Start download'
+    '打开 Mods 目录' = 'Open Mods folder'
+    '文件中没有找到有效的 Mod ID' = 'No valid Mod IDs found in the file'
+    '文件是空的，请选择包含 Mod ID 的文件' = 'The file is empty; choose a file containing Mod IDs'
+    '文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*' = 'Text files (*.txt)|*.txt|All files (*.*)|*.*'
+    '新的 AppID 已存在' = 'The new AppID already exists'
+    '未完成设置，程序将退出。' = 'Setup was not completed; the program will exit.'
+    '没有识别到有效的 Mod ID' = 'No valid Mod IDs found'
+    '添加为新游戏' = 'Add as new game'
+    '清空日志' = 'Clear log'
+    '游戏名称' = 'Game name'
+    '游戏名称：' = 'Game name:'
+    '游戏：' = 'Game:'
+    '用户名 {0}' = 'user {0}'
+    '目录尚未配置' = 'No folder configured yet'
+    '确定删除游戏 ''{0}''？' = 'Delete game ''{0}''?'
+    '确认' = 'Confirm'
+    '程序 (*.exe)|*.exe' = 'Programs (*.exe)|*.exe'
+    '管理游戏' = 'Manage games'
+    '粘贴 Mod ID（每行一个 / 逗号 / 空格 / 创意工坊链接都行）：' = 'Paste Mod IDs (one per line, comma/space separated, or Workshop links):'
+    '该 AppID 已存在' = 'This AppID already exists'
+    '该游戏尚未配置 Mods 目录，请点击「管理游戏」或「配置当前游戏」' = 'This game has no Mods folder configured; use "Manage games" or "Configure current game"'
+    '请先在列表中选择要修改的游戏' = 'Select a game in the list first'
+    '请先选择游戏' = 'Select a game first'
+    '读取文件失败：{0}' = 'Failed to read file: {0}'
+    '跳过失败继续' = 'Skip failures'
+    '选择包含 Mod ID 列表的文件' = 'Select a file containing Mod IDs'
+    '配置当前游戏' = 'Configure game'
+    '配置根节点不是对象' = 'Config root is not an object'
+    '配置：{0}' = 'Configure: {0}'
+    '需要登录拥有该游戏的 Steam 账号（匿名下载不含该游戏内容）；或条目已私有/下架、AppID 不对。' = 'A Steam account that owns this game is required (anonymous downloads do not include this game); or the item is private/removed, or the AppID is wrong.'
+}
+
+# 取界面文案：$Lang='en' 时按词典翻译（缺 key 回落原文）；带参数时按 {0} 占位符 Format。
+# 主脚本内由 $Lang/$script:EnTable 驱动；worker runspace 内 $Lang/$script:EnTable 不存在，
+# 由 $sync.En（en 时为主脚本词典、zh 时为空表）非空决定是否翻译。
+function T {
+    param([string]$Key, [Parameter(ValueFromRemainingArguments=$true)]$Fmt)
+    $s = $Key
+    $tbl = $null
+    $use = $false
+    try {
+        $mainTbl = $script:EnTable
+        if ($null -ne $mainTbl -and $mainTbl.Count -gt 0) {
+            $tbl = $mainTbl
+            if ("$Lang" -eq 'en') { $use = $true }
+        } elseif ($null -ne $sync -and $null -ne $sync.En -and $sync.En.Count -gt 0) {
+            $tbl = $sync.En
+            $use = $true
+        }
+    } catch { }
+    if ($use -and $null -ne $tbl -and $tbl.ContainsKey($Key)) { $s = [string]$tbl[$Key] }
+    if ($null -ne $Fmt -and @($Fmt).Count -gt 0) {
+        try { $s = [string]::Format($s, @($Fmt)) } catch { }
+    }
+    return $s
+}
+
+# ---------------- 游戏预设列表 ----------------
+
 # ---------------- 游戏预设列表 ----------------
 $GamePresets = @(
-    @{ AppId="294100"; Name="环世界 (RimWorld)";      CopyToMods=$true  },
-    @{ AppId="550";    Name="求生之路2 (L4D2)";       CopyToMods=$false },
-    @{ AppId="4000";   Name="Garry's Mod";            CopyToMods=$false },
-    @{ AppId="255710"; Name="城市天际线";             CopyToMods=$true  },
-    @{ AppId="108600"; Name="僵尸毁灭工程";           CopyToMods=$true  },
-    @{ AppId="322330"; Name="饥荒联机版 (DST)";       CopyToMods=$true  },
-    @{ AppId="107410"; Name="武装突袭3 (Arma 3)";     CopyToMods=$false },
-    @{ AppId="346110"; Name="方舟：生存进化";         CopyToMods=$false },
-    @{ AppId="227300"; Name="欧洲卡车模拟2";          CopyToMods=$false },
-    @{ AppId="270880"; Name="美国卡车模拟";           CopyToMods=$false },
-    @{ AppId="427520"; Name="异星工厂";               CopyToMods=$false },
-    @{ AppId="281990"; Name="群星 (Stellaris)";       CopyToMods=$true  },
-    @{ AppId="1158310"; Name="十字军之王3";           CopyToMods=$true  },
-    @{ AppId="394360"; Name="钢铁雄心4";              CopyToMods=$true  },
-    @{ AppId="244850"; Name="太空工程师";             CopyToMods=$true  },
-    @{ AppId="262060"; Name="暗黑地牢 (Darkest Dungeon)"; CopyToMods=$true  }
+    @{ AppId="294100"; Name="环世界 (RimWorld)";      En="RimWorld";                   CopyToMods=$true  },
+    @{ AppId="550";    Name="求生之路2 (L4D2)";       En="Left 4 Dead 2 (L4D2)";       CopyToMods=$false },
+    @{ AppId="4000";   Name="Garry's Mod";            En="Garry's Mod";                CopyToMods=$false },
+    @{ AppId="255710"; Name="城市天际线";             En="Cities: Skylines";           CopyToMods=$true  },
+    @{ AppId="108600"; Name="僵尸毁灭工程";           En="Project Zomboid";            CopyToMods=$true  },
+    @{ AppId="322330"; Name="饥荒联机版 (DST)";       En="Don't Starve Together (DST)"; CopyToMods=$true  },
+    @{ AppId="107410"; Name="武装突袭3 (Arma 3)";     En="Arma 3";                     CopyToMods=$false },
+    @{ AppId="346110"; Name="方舟：生存进化";         En="ARK: Survival Evolved";      CopyToMods=$false },
+    @{ AppId="227300"; Name="欧洲卡车模拟2";          En="Euro Truck Simulator 2";     CopyToMods=$false },
+    @{ AppId="270880"; Name="美国卡车模拟";           En="American Truck Simulator";   CopyToMods=$false },
+    @{ AppId="427520"; Name="异星工厂";               En="Factorio";                   CopyToMods=$false },
+    @{ AppId="281990"; Name="群星 (Stellaris)";       En="Stellaris";                  CopyToMods=$true  },
+    @{ AppId="1158310"; Name="十字军之王3";           En="Crusader Kings III";         CopyToMods=$true  },
+    @{ AppId="394360"; Name="钢铁雄心4";              En="Hearts of Iron IV";          CopyToMods=$true  },
+    @{ AppId="244850"; Name="太空工程师";             En="Space Engineers";            CopyToMods=$true  },
+    @{ AppId="262060"; Name="暗黑地牢 (Darkest Dungeon)"; En="Darkest Dungeon";        CopyToMods=$true  }
 )
+
+# 游戏显示名：en 下优先预设的 En 字段（按 AppId 或原名匹配；自定义/改名游戏回落存储名）。
+function Get-GameDisplayName {
+    param($Game, [string]$AppId = '')
+    if ($null -eq $Game) { return '' }
+    $name = "$($Game.Name)"
+    $isEn = $false
+    try { if ("$Lang" -eq 'en') { $isEn = $true } } catch { }
+    if (-not $isEn) { return $name }
+    if ($Game.En) { return [string]$Game.En }
+    $aid = $AppId
+    if (-not $aid -and $Game.AppId) { $aid = "$($Game.AppId)" }
+    if ($aid) {
+        foreach ($p in $GamePresets) {
+            if ("$($p.AppId)" -eq $aid) { return [string]$p.En }
+        }
+    }
+    foreach ($p in $GamePresets) {
+        if ("$($p.Name)" -eq $name) { return [string]$p.En }
+    }
+    return $name
+}
 
 # ---------------- 配置工具函数 ----------------
 function ConvertTo-HashtableRecursive($obj) {
@@ -75,7 +242,7 @@ function Load-Config {
         try {
             $json = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $cfg  = ConvertTo-HashtableRecursive $json
-            if ($null -eq $cfg -or $cfg -isnot [hashtable]) { throw '配置根节点不是对象' }
+            if ($null -eq $cfg -or $cfg -isnot [hashtable]) { throw (T '配置根节点不是对象') }
             if ($cfg.Games -isnot [hashtable]) { $cfg.Games = @{} }
             foreach ($k in @('SteamCmd','SteamUser','InstallDir','LastGame')) {
                 if ($null -eq $cfg[$k] -or $cfg[$k] -isnot [string]) { $cfg[$k] = '' }
@@ -206,10 +373,10 @@ function Get-RetryDelayMs([string]$Reason, [int]$Attempt) {
 
 # 失败原因 → 中文解释与建议（纯函数；未知原因返回 ''）
 function Get-FailureAdvice([string]$Reason) {
-    if ($Reason -match 'Timeout') { return '下载超时（网络慢或大文件）：会自动重试并续用已下载缓存；反复超时请检查网络。' }
-    if ($Reason -match 'No subscription' -or $Reason -match 'Failure') { return '需要登录拥有该游戏的 Steam 账号（匿名下载不含该游戏内容）；或条目已私有/下架、AppID 不对。' }
-    if ($Reason -match 'Rate Limit') { return 'Steam 登录限流：停止重试至少 1 小时后再试。' }
-    if ($Reason -match 'Access Denied') { return 'Steam 拒绝访问：检查 SteamCMD 目录权限或残留缓存。' }
+    if ($Reason -match 'Timeout') { return (T '下载超时（网络慢或大文件）：会自动重试并续用已下载缓存；反复超时请检查网络。') }
+    if ($Reason -match 'No subscription' -or $Reason -match 'Failure') { return (T '需要登录拥有该游戏的 Steam 账号（匿名下载不含该游戏内容）；或条目已私有/下架、AppID 不对。') }
+    if ($Reason -match 'Rate Limit') { return (T 'Steam 登录限流：停止重试至少 1 小时后再试。') }
+    if ($Reason -match 'Access Denied') { return (T 'Steam 拒绝访问：检查 SteamCMD 目录权限或残留缓存。') }
     return ''
 }
 
@@ -219,7 +386,7 @@ function Show-GlobalSettingsDialog {
     param($CurrentCfg)
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "全局设置 - WorkshopDL-PS v$AppVersion"
+    $dlg.Text = (T '全局设置 - WorkshopDL-PS v{0}' $AppVersion)
     $dlg.Size = [System.Drawing.Size]::new(560, 220)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
@@ -228,9 +395,9 @@ function Show-GlobalSettingsDialog {
     $dlg.Font = [System.Drawing.Font]::new("Microsoft YaHei UI", 9)
 
     $fields = @(
-        @{ Key="SteamCmd";   Label="SteamCMD 路径："; IsFile=$true  },
-        @{ Key="SteamUser";  Label="Steam 用户名（留空匿名）："; IsFile=$false },
-        @{ Key="InstallDir"; Label="SteamCMD 目录：";  IsFile=$false }
+        @{ Key="SteamCmd";   Label=(T 'SteamCMD 路径：'); IsFile=$true  },
+        @{ Key="SteamUser";  Label=(T 'Steam 用户名（留空匿名）：'); IsFile=$false },
+        @{ Key="InstallDir"; Label=(T 'SteamCMD 目录：');  IsFile=$false }
     )
 
     $boxes = @{}
@@ -259,7 +426,7 @@ function Show-GlobalSettingsDialog {
                 $tag = $this.Tag
                 if ($tag.IsFile) {
                     $fd = New-Object System.Windows.Forms.OpenFileDialog
-                    $fd.Filter = "程序 (*.exe)|*.exe"
+                    $fd.Filter = (T '程序 (*.exe)|*.exe')
                     if ($fd.ShowDialog() -eq "OK") { $tag.TextBox.Text = $fd.FileName }
                 } else {
                     $fd = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -272,14 +439,14 @@ function Show-GlobalSettingsDialog {
     }
 
     $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = "保存"
+    $btnOk.Text = (T '保存')
     $btnOk.Location = [System.Drawing.Point]::new(310, ($y + 10))
     $btnOk.Size = [System.Drawing.Size]::new(80, 30)
     $btnOk.DialogResult = "OK"
     $dlg.Controls.Add($btnOk)
 
     $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = "取消"
+    $btnCancel.Text = (T '取消')
     $btnCancel.Location = [System.Drawing.Point]::new(400, ($y + 10))
     $btnCancel.Size = [System.Drawing.Size]::new(80, 30)
     $btnCancel.DialogResult = "Cancel"
@@ -301,7 +468,7 @@ function Show-ManageGamesDialog {
     param($Cfg)
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "管理游戏"
+    $dlg.Text = (T '管理游戏')
     $dlg.Size = [System.Drawing.Size]::new(780, 560)
     $dlg.StartPosition = "CenterParent"
     $dlg.Font = [System.Drawing.Font]::new("Microsoft YaHei UI", 9)
@@ -313,15 +480,15 @@ function Show-ManageGamesDialog {
     $lv.FullRowSelect = $true
     $lv.GridLines = $true
     $lv.MultiSelect = $false
-    [void]$lv.Columns.Add("游戏名称", 260)
+    [void]$lv.Columns.Add((T '游戏名称'), 260)
     [void]$lv.Columns.Add("AppID", 90)
-    [void]$lv.Columns.Add("Mods 目录", 370)
+    [void]$lv.Columns.Add((T 'Mods 目录'), 370)
     $dlg.Controls.Add($lv)
 
     $y = 310
 
     $lblName = New-Object System.Windows.Forms.Label
-    $lblName.Text = "游戏名称："
+    $lblName.Text = (T '游戏名称：')
     $lblName.Location = [System.Drawing.Point]::new(12, ($y + 4))
     $lblName.Size = [System.Drawing.Size]::new(80, 24)
     $dlg.Controls.Add($lblName)
@@ -345,7 +512,7 @@ function Show-ManageGamesDialog {
     $dlg.Controls.Add($txtAppId)
 
     $lblPreset = New-Object System.Windows.Forms.Label
-    $lblPreset.Text = "从预设选择："
+    $lblPreset.Text = (T '从预设选择：')
     $lblPreset.Location = [System.Drawing.Point]::new(300, ($y + 4))
     $lblPreset.Size = [System.Drawing.Size]::new(100, 24)
     $dlg.Controls.Add($lblPreset)
@@ -354,9 +521,9 @@ function Show-ManageGamesDialog {
     $cmbPreset.Location = [System.Drawing.Point]::new(400, $y)
     $cmbPreset.Size = [System.Drawing.Size]::new(350, 24)
     $cmbPreset.DropDownStyle = "DropDownList"
-    [void]$cmbPreset.Items.Add("(请选择)")
+    [void]$cmbPreset.Items.Add((T '(请选择)'))
     foreach ($p in $GamePresets) {
-        [void]$cmbPreset.Items.Add("$($p.AppId) - $($p.Name)")
+        [void]$cmbPreset.Items.Add("$($p.AppId) - $(Get-GameDisplayName $p)")
     }
     $cmbPreset.SelectedIndex = 0
     $dlg.Controls.Add($cmbPreset)
@@ -364,7 +531,7 @@ function Show-ManageGamesDialog {
     $y += 35
 
     $lblModsDir = New-Object System.Windows.Forms.Label
-    $lblModsDir.Text = "Mods 目录："
+    $lblModsDir.Text = (T 'Mods 目录：')
     $lblModsDir.Location = [System.Drawing.Point]::new(12, ($y + 4))
     $lblModsDir.Size = [System.Drawing.Size]::new(80, 24)
     $dlg.Controls.Add($lblModsDir)
@@ -387,7 +554,7 @@ function Show-ManageGamesDialog {
     $y += 35
 
     $chkCopy = New-Object System.Windows.Forms.CheckBox
-    $chkCopy.Text = "下载后自动复制到 Mods 目录"
+    $chkCopy.Text = (T '下载后自动复制到 Mods 目录')
     $chkCopy.Location = [System.Drawing.Point]::new(100, $y)
     $chkCopy.Size = [System.Drawing.Size]::new(300, 24)
     $chkCopy.Checked = $true
@@ -399,7 +566,7 @@ function Show-ManageGamesDialog {
         $lv.Items.Clear()
         foreach ($appId in ($Cfg.Games.Keys | Sort-Object)) {
             $g = $Cfg.Games[$appId]
-            $item = New-Object System.Windows.Forms.ListViewItem("$($g.Name)")
+            $item = New-Object System.Windows.Forms.ListViewItem("$(Get-GameDisplayName $g $appId)")
             [void]$item.SubItems.Add("$appId")
             [void]$item.SubItems.Add("$($g.ModsDir)")
             $item.Tag = $appId
@@ -412,7 +579,7 @@ function Show-ManageGamesDialog {
         if ($lv.SelectedItems.Count -eq 0) { return }
         $appId = $lv.SelectedItems[0].Tag
         $g = $Cfg.Games[$appId]
-        $txtName.Text    = "$($g.Name)"
+        $txtName.Text    = "$(Get-GameDisplayName $g $appId)"
         $txtAppId.Text   = "$appId"
         $txtModsDir.Text = "$($g.ModsDir)"
         $chkCopy.Checked = [bool]$g.CopyToMods
@@ -429,7 +596,7 @@ function Show-ManageGamesDialog {
     })
 
     $btnAdd = New-Object System.Windows.Forms.Button
-    $btnAdd.Text = "添加为新游戏"
+    $btnAdd.Text = (T '添加为新游戏')
     $btnAdd.Location = [System.Drawing.Point]::new(12, $y)
     $btnAdd.Size = [System.Drawing.Size]::new(130, 32)
     $dlg.Controls.Add($btnAdd)
@@ -438,15 +605,15 @@ function Show-ManageGamesDialog {
         $appId = $txtAppId.Text.Trim()
         $name  = $txtName.Text.Trim()
         if (-not $appId -or -not $name) {
-            [System.Windows.Forms.MessageBox]::Show("AppID 和游戏名称不能为空")
+            [System.Windows.Forms.MessageBox]::Show((T 'AppID 和游戏名称不能为空'))
             return
         }
         if ($appId -notmatch '^\d+$') {
-            [System.Windows.Forms.MessageBox]::Show("AppID 必须是纯数字")
+            [System.Windows.Forms.MessageBox]::Show((T 'AppID 必须是纯数字'))
             return
         }
         if ($Cfg.Games.ContainsKey($appId)) {
-            [System.Windows.Forms.MessageBox]::Show("该 AppID 已存在")
+            [System.Windows.Forms.MessageBox]::Show((T '该 AppID 已存在'))
             return
         }
         $Cfg.Games[$appId] = @{
@@ -459,14 +626,14 @@ function Show-ManageGamesDialog {
     })
 
     $btnUpdate = New-Object System.Windows.Forms.Button
-    $btnUpdate.Text = "保存修改"
+    $btnUpdate.Text = (T '保存修改')
     $btnUpdate.Location = [System.Drawing.Point]::new(152, $y)
     $btnUpdate.Size = [System.Drawing.Size]::new(110, 32)
     $dlg.Controls.Add($btnUpdate)
 
     $btnUpdate.Add_Click({
         if ($lv.SelectedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("请先在列表中选择要修改的游戏")
+            [System.Windows.Forms.MessageBox]::Show((T '请先在列表中选择要修改的游戏'))
             return
         }
         $oldAppId = $lv.SelectedItems[0].Tag
@@ -474,13 +641,13 @@ function Show-ManageGamesDialog {
         $name  = $txtName.Text.Trim()
         if (-not $appId -or -not $name) { return }
         if ($appId -notmatch '^\d+$') {
-            [System.Windows.Forms.MessageBox]::Show("AppID 必须是纯数字")
+            [System.Windows.Forms.MessageBox]::Show((T 'AppID 必须是纯数字'))
             return
         }
 
         if ($appId -ne $oldAppId) {
             if ($Cfg.Games.ContainsKey($appId)) {
-                [System.Windows.Forms.MessageBox]::Show("新的 AppID 已存在")
+                [System.Windows.Forms.MessageBox]::Show((T '新的 AppID 已存在'))
                 return
             }
             $Cfg.Games.Remove($oldAppId)
@@ -495,7 +662,7 @@ function Show-ManageGamesDialog {
     })
 
     $btnDelete = New-Object System.Windows.Forms.Button
-    $btnDelete.Text = "删除选中"
+    $btnDelete.Text = (T '删除选中')
     $btnDelete.Location = [System.Drawing.Point]::new(272, $y)
     $btnDelete.Size = [System.Drawing.Size]::new(110, 32)
     $dlg.Controls.Add($btnDelete)
@@ -503,7 +670,7 @@ function Show-ManageGamesDialog {
     $btnDelete.Add_Click({
         if ($lv.SelectedItems.Count -eq 0) { return }
         $appId = $lv.SelectedItems[0].Tag
-        $r = [System.Windows.Forms.MessageBox]::Show("确定删除游戏 '$($Cfg.Games[$appId].Name)'？", "确认", "YesNo")
+        $r = [System.Windows.Forms.MessageBox]::Show((T "确定删除游戏 '{0}'？" (Get-GameDisplayName $Cfg.Games[$appId] $appId)), (T '确认'), "YesNo")
         if ($r -eq "Yes") {
             $Cfg.Games.Remove($appId)
             & $refreshList
@@ -512,7 +679,7 @@ function Show-ManageGamesDialog {
     })
 
     $btnClose = New-Object System.Windows.Forms.Button
-    $btnClose.Text = "关闭"
+    $btnClose.Text = (T '关闭')
     $btnClose.Location = [System.Drawing.Point]::new(662, $y)
     $btnClose.Size = [System.Drawing.Size]::new(90, 32)
     $btnClose.Add_Click({ $dlg.Close() })
@@ -541,13 +708,14 @@ $sync.Cancel   = $false
 $sync.Pids     = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
 $sync.StallLimitSec = 600
 $sync.CapSec        = 7200
+$sync.En       = $(if ($Lang -eq 'en') { $script:EnTable } else { @{} })
 if ($script:ConfigLoadError) {
-    [void]$sync.Log.Add("[系统] 配置文件损坏，已备份为 config.json.corrupt 并恢复默认：$script:ConfigLoadError")
+    [void]$sync.Log.Add((T '[系统] 配置文件损坏，已备份为 config.json.corrupt 并恢复默认：{0}' $script:ConfigLoadError))
 }
 
 # ---------------- 主窗口 ----------------
 $form            = New-Object System.Windows.Forms.Form
-$form.Text       = "WorkshopDL-PS v$AppVersion - Steam 创意工坊下载器"
+$form.Text       = (T 'WorkshopDL-PS v{0} - Steam 创意工坊下载器' $AppVersion)
 $form.Size       = [System.Drawing.Size]::new(740, 620)
 $form.StartPosition = "CenterScreen"
 $form.Font       = [System.Drawing.Font]::new("Microsoft YaHei UI", 9)
@@ -555,7 +723,7 @@ $form.MinimumSize = [System.Drawing.Size]::new(600, 520)
 
 # 游戏选择行
 $lblGame = New-Object System.Windows.Forms.Label
-$lblGame.Text = "游戏："
+$lblGame.Text = (T '游戏：')
 $lblGame.Location = [System.Drawing.Point]::new(12, 15)
 $lblGame.Size = [System.Drawing.Size]::new(50, 24)
 $form.Controls.Add($lblGame)
@@ -568,26 +736,26 @@ $cmbGame.DisplayMember = "Display"
 $form.Controls.Add($cmbGame)
 
 $btnManage = New-Object System.Windows.Forms.Button
-$btnManage.Text = "管理游戏"
+$btnManage.Text = (T '管理游戏')
 $btnManage.Location = [System.Drawing.Point]::new(452, 11)
 $btnManage.Size = [System.Drawing.Size]::new(100, 26)
 $form.Controls.Add($btnManage)
 
 $btnGlobalSettings = New-Object System.Windows.Forms.Button
-$btnGlobalSettings.Text = "全局设置"
+$btnGlobalSettings.Text = (T '全局设置')
 $btnGlobalSettings.Location = [System.Drawing.Point]::new(560, 11)
 $btnGlobalSettings.Size = [System.Drawing.Size]::new(100, 26)
 $form.Controls.Add($btnGlobalSettings)
 
 # 输入标签
 $lbl = New-Object System.Windows.Forms.Label
-$lbl.Text = "粘贴 Mod ID（每行一个 / 逗号 / 空格 / 创意工坊链接都行）："
+$lbl.Text = (T '粘贴 Mod ID（每行一个 / 逗号 / 空格 / 创意工坊链接都行）：')
 $lbl.Location = [System.Drawing.Point]::new(12, 48)
 $lbl.Size = [System.Drawing.Size]::new(500, 20)
 $form.Controls.Add($lbl)
 
 $btnImport = New-Object System.Windows.Forms.Button
-$btnImport.Text = "从文件导入"
+$btnImport.Text = (T '从文件导入')
 $btnImport.Location = [System.Drawing.Point]::new(600, 45)
 $btnImport.Size = [System.Drawing.Size]::new(112, 26)
 $form.Controls.Add($btnImport)
@@ -603,46 +771,46 @@ $form.Controls.Add($txtInput)
 
 # 按钮栏
 $btnGo             = New-Object System.Windows.Forms.Button
-$btnGo.Text        = "开始下载"
+$btnGo.Text        = (T '开始下载')
 $btnGo.Location    = [System.Drawing.Point]::new(12, 210)
 $btnGo.Size        = [System.Drawing.Size]::new(90, 32)
 $form.Controls.Add($btnGo)
 
 $btnStop           = New-Object System.Windows.Forms.Button
-$btnStop.Text      = "停止"
+$btnStop.Text      = (T '停止')
 $btnStop.Location  = [System.Drawing.Point]::new(112, 210)
 $btnStop.Size      = [System.Drawing.Size]::new(70, 32)
 $btnStop.Enabled   = $false
 $form.Controls.Add($btnStop)
 
 $btnOpen           = New-Object System.Windows.Forms.Button
-$btnOpen.Text      = "打开 Mods 目录"
+$btnOpen.Text      = (T '打开 Mods 目录')
 $btnOpen.Location  = [System.Drawing.Point]::new(192, 210)
 $btnOpen.Size      = [System.Drawing.Size]::new(110, 32)
 $form.Controls.Add($btnOpen)
 
 $btnClear          = New-Object System.Windows.Forms.Button
-$btnClear.Text     = "清空日志"
+$btnClear.Text     = (T '清空日志')
 $btnClear.Location = [System.Drawing.Point]::new(312, 210)
 $btnClear.Size     = [System.Drawing.Size]::new(80, 32)
 $form.Controls.Add($btnClear)
 
 $btnConfigCurrent  = New-Object System.Windows.Forms.Button
-$btnConfigCurrent.Text = "配置当前游戏"
+$btnConfigCurrent.Text = (T '配置当前游戏')
 $btnConfigCurrent.Location = [System.Drawing.Point]::new(402, 210)
 $btnConfigCurrent.Size = [System.Drawing.Size]::new(110, 32)
 $form.Controls.Add($btnConfigCurrent)
 
 # 失败策略：单选
 $rbStop = New-Object System.Windows.Forms.RadioButton
-$rbStop.Text = "失败即停"
+$rbStop.Text = (T '失败即停')
 $rbStop.Location = [System.Drawing.Point]::new(530, 218)
 $rbStop.Size = [System.Drawing.Size]::new(80, 22)
 $rbStop.Checked = $true
 $form.Controls.Add($rbStop)
 
 $rbSkip = New-Object System.Windows.Forms.RadioButton
-$rbSkip.Text = "跳过失败继续"
+$rbSkip.Text = (T '跳过失败继续')
 $rbSkip.Location = [System.Drawing.Point]::new(614, 218)
 $rbSkip.Size = [System.Drawing.Size]::new(110, 22)
 $form.Controls.Add($rbSkip)
@@ -666,7 +834,7 @@ function Refresh-GameCombo {
     $sorted = $Cfg.Games.Keys | Sort-Object { $Cfg.Games[$_].Name }
     foreach ($appId in $sorted) {
         $g = $Cfg.Games[$appId]
-        $display = if ($g.ModsDir) { $g.Name } else { "$($g.Name)  ⚠ 未配置 Mods 目录" }
+        $display = if ($g.ModsDir) { Get-GameDisplayName $g $appId } else { (T '{0}  ⚠ 未配置 Mods 目录' (Get-GameDisplayName $g $appId)) }
         $obj = [pscustomobject]@{ AppId = "$appId"; Display = "$display" }
         [void]$cmbGame.Items.Add($obj)
     }
@@ -725,7 +893,7 @@ function Start-Download {
     $ps.Runspace = $rs
     # runspace 与主脚本作用域隔离：分类重试函数定义须对 worker 块可见（单一事实源，定义文本运行时取自主脚本，不复制函数体）。
     # 多语句管道 BeginInvoke 会引擎级死锁（首句跑完、次句永不执行），故合并为单脚本注入；param 必须保持首句
-    $funcDefs = "function Get-WorkshopFailureReason {`n$((Get-Command Get-WorkshopFailureReason).Definition)`n}`nfunction Get-RetryDelayMs {`n$((Get-Command Get-RetryDelayMs).Definition)`n}" + "`nfunction Get-FailureAdvice {`n$((Get-Command Get-FailureAdvice).Definition)`n}"
+    $funcDefs = "function Get-WorkshopFailureReason {`n$((Get-Command Get-WorkshopFailureReason).Definition)`n}`nfunction Get-RetryDelayMs {`n$((Get-Command Get-RetryDelayMs).Definition)`n}" + "`nfunction Get-FailureAdvice {`n$((Get-Command Get-FailureAdvice).Definition)`n}" + "`nfunction T {`n$((Get-Command T).Definition)`n}"
     $workerText = ({
         param($Ids, $BatchSize)
 
@@ -898,7 +1066,7 @@ function Start-Download {
 
         while ($globalIdx -lt $total) {
             if ($sync.Cancel) {
-                Write-Log "已取消，停止后续批次"
+                Write-Log (T '已取消，停止后续批次')
                 $cancelled = $true
                 break
             }
@@ -908,7 +1076,7 @@ function Start-Download {
             $pending = @($Ids[$bStart..$bEnd])
             $globalIdx = $bEnd + 1
 
-            Write-Log "(批次 $batchNo/$numBatches) 下载 $($pending.Count) 个 Mod：$($pending -join ', ')"
+            Write-Log (T '(批次 {0}/{1}) 下载 {2} 个 Mod：{3}' $batchNo $numBatches $pending.Count ($pending -join ', '))
 
             $output = ""
             $displayOutput = ""
@@ -917,7 +1085,7 @@ function Start-Download {
             # ---------- 重试循环 ----------
             for ($attempt = 1; $attempt -le $maxRetry; $attempt++) {
                 if ($sync.Cancel) {
-                    Write-Log "已取消，停止后续批次"
+                    Write-Log (T '已取消，停止后续批次')
                     $cancelled = $true
                     break
                 }
@@ -980,11 +1148,11 @@ function Start-Download {
                         try {
                             $killReason = Watch-SteamCmdProcess $proc $consoleLogPath $consoleLogStart
                             if ($killReason -and $killReason -ne 'Cancel') {
-                                Write-Log "    ⚠ SteamCMD 看门狗触发（$killReason），终止本次尝试"
+                                Write-Log (T '    ⚠ SteamCMD 看门狗触发（{0}），终止本次尝试' $killReason)
                             }
                             if ($killReason) { Stop-SteamCmdTree $proc }
                         } catch {
-                            Write-Log "    ⚠ 看门狗内部异常：$($_.Exception.Message)（尝试终止 SteamCMD）"
+                            Write-Log (T '    ⚠ 看门狗内部异常：{0}（尝试终止 SteamCMD）' ($_.Exception.Message))
                             if ($killReason -ne 'AuthPrompt') { $watchdogTimeout = $true }
                             try { Stop-SteamCmdTree $proc } catch { try { if (-not $proc.HasExited) { $proc.Kill() } } catch { } }
                         } finally {
@@ -1047,7 +1215,7 @@ function Start-Download {
                             $fileCount = (Get-ChildItem -LiteralPath $checkPath -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
                             $baseCount = if ($baseline.ContainsKey($id)) { $baseline[$id] } else { 0 }
                             if ($fileCount -gt $baseCount) {
-                                Write-Log "    ⚠ [$id] 输出未捕获，但目录文件数由 $baseCount 增至 $fileCount，视为成功"
+                                Write-Log (T '    ⚠ [{0}] 输出未捕获，但目录文件数由 {1} 增至 {2}，视为成功' $id $baseCount $fileCount)
                                 $okIds += $id
                             }
                         }
@@ -1057,10 +1225,10 @@ function Start-Download {
                 # 成功的 ID 立即移出待重试集合，并复制到 Mods 目录
                 $newlyOk = @($pending | Where-Object { $okIds -contains $_ })
                 if ($newlyOk.Count -gt 0) {
-                    if ($attempt -gt 1) { Write-Log "    √ 第 $attempt 次尝试成功：$($newlyOk -join ', ')" }
+                    if ($attempt -gt 1) { Write-Log (T '    √ 第 {0} 次尝试成功：{1}' $attempt ($newlyOk -join ', ')) }
                     foreach ($id in $newlyOk) {
                         $okCount++
-                        Write-Log "    √ [$id] 下载成功"
+                        Write-Log (T '    √ [{0}] 下载成功' $id)
 
                         $src = Join-Path $cfg.InstallDir "steamapps\workshop\content\$appId\$id"
                         if (Test-Path -LiteralPath $src) {
@@ -1072,22 +1240,22 @@ function Start-Download {
                                     # -Force 纳入隐藏文件（旧 '*' 通配不含隐藏文件，语义略增强）
                                     $srcItems = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop)
                                     if ($srcItems.Count -eq 0) {
-                                        Write-Log "    ⚠ [$id] 源目录为空，未复制任何文件：$src"
+                                        Write-Log (T '    ⚠ [{0}] 源目录为空，未复制任何文件：{1}' $id $src)
                                     } else {
                                         $srcItems | Copy-Item -Destination $dst -Recurse -Force -ErrorAction Stop
                                         $srcCount = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force -ErrorAction SilentlyContinue).Count
                                         $dstCount = @(Get-ChildItem -LiteralPath $dst -Recurse -File -Force -ErrorAction SilentlyContinue).Count
-                                        if ($dstCount -lt $srcCount) { throw "复制不完整：源 $srcCount 个文件，目标仅 $dstCount 个" }
-                                        Write-Log "    √ [$id] 已复制到 $($gameCfg.ModsDir)"
+                                        if ($dstCount -lt $srcCount) { throw (T '复制不完整：源 {0} 个文件，目标仅 {1} 个' $srcCount $dstCount) }
+                                        Write-Log (T '    √ [{0}] 已复制到 {1}' $id $gameCfg.ModsDir)
                                     }
                                 } catch {
-                                    Write-Log "    × [$id] 复制到 Mods 目录失败：$($_.Exception.Message)"
+                                    Write-Log (T '    × [{0}] 复制到 Mods 目录失败：{1}' $id ($_.Exception.Message))
                                 }
                             } else {
-                                Write-Log "    √ [$id] 已下载到 $src（未复制）"
+                                Write-Log (T '    √ [{0}] 已下载到 {1}（未复制）' $id $src)
                             }
                         } else {
-                            Write-Log "    ⚠ [$id] 下载标记成功但目录不存在，检查 $src"
+                            Write-Log (T '    ⚠ [{0}] 下载标记成功但目录不存在，检查 {1}' $id $src)
                         }
                     }
                     $pending = @($pending | Where-Object { $okIds -notcontains $_ })
@@ -1103,7 +1271,7 @@ function Start-Download {
                         $noRetryIds += $id
                         $failCount++
                         $failedIds.Add($id)
-                        Write-Log "    × [$id] SteamCMD 在隐藏窗口中请求密码/Steam Guard 验证码：请先在命令行执行 +login 缓存凭据，或留空用户名使用匿名"
+                        Write-Log (T '    × [{0}] SteamCMD 在隐藏窗口中请求密码/Steam Guard 验证码：请先在命令行执行 +login 缓存凭据，或留空用户名使用匿名' $id)
                     }
                     $pending = @()
                     break
@@ -1121,9 +1289,9 @@ function Start-Download {
                             $failCount++
                             $failedIds.Add($id)
                             if ($reason -match 'Rate Limit') {
-                                Write-Log "    × [$id] Steam 登录限流（Rate Limit Exceeded）：请停止重试至少 1 小时后再试"
+                                Write-Log (T '    × [{0}] Steam 登录限流（Rate Limit Exceeded）：请停止重试至少 1 小时后再试' $id)
                             } else {
-                                Write-Log "    × [$id] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）"
+                                Write-Log (T '    × [{0}] 下载失败：需登录拥有游戏本体的账号（个别游戏仅限匿名，可尝试留空用户名）' $id)
                             }
                         } else {
                             $retryable += $id
@@ -1132,7 +1300,7 @@ function Start-Download {
                     }
                     $pending = $retryable
                     if ($pending.Count -eq 0) { break }
-                    Write-Log "    第 $attempt 次尝试后仍有 $($pending.Count) 个失败：$($pending -join ', ')，$([Math]::Round($delayMs / 1000.0, 1)) 秒后重试..."
+                    Write-Log (T '    第 {0} 次尝试后仍有 {1} 个失败：{2}，{3} 秒后重试...' $attempt $pending.Count ($pending -join ', ') ([Math]::Round($delayMs / 1000.0, 1)))
                     # 取消即时生效：退避等待切 100ms 片，取消后立即跳出（非取消路径总等待时长不变）
                     $waitedMs = 0
                     while ($waitedMs -lt $delayMs -and -not $sync.Cancel) {
@@ -1152,18 +1320,18 @@ function Start-Download {
                 foreach ($id in $pending) {
                     $failCount++
                     $failedIds.Add($id)
-                    Write-Log "    × [$id] 下载失败（已重试 $maxRetry 次）"
+                    Write-Log (T '    × [{0}] 下载失败（已重试 {1} 次）' $id $maxRetry)
                 }
 
                 $tailLines = ($displayOutput -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join " | "
-                if ($tailLines) { Write-Log "    最后输出：$tailLines" }
+                if ($tailLines) { Write-Log (T '    最后输出：{0}' $tailLines) }
 
                 if ($batchNo -eq 1) {
-                    Write-Log "  可能原因："
-                    Write-Log "  1. 该游戏不支持匿名下载（需要拥有游戏）"
-                    Write-Log "  2. Mod ID 无效或已被删除"
-                    Write-Log "  3. 网络问题，或 SteamCMD 凭据失效"
-                    Write-Log "  如需账号登录，请先在命令行执行："
+                    Write-Log (T '  可能原因：')
+                    Write-Log (T '  1. 该游戏不支持匿名下载（需要拥有游戏）')
+                    Write-Log (T '  2. Mod ID 无效或已被删除')
+                    Write-Log (T '  3. 网络问题，或 SteamCMD 凭据失效')
+                    Write-Log (T '  如需账号登录，请先在命令行执行：')
                     Write-Log "    $($cfg.SteamCmd) +login $($cfg.SteamUser)"
                 }
 
@@ -1180,27 +1348,27 @@ function Start-Download {
                 $steamLogDir = [System.IO.Path]::GetDirectoryName($cfg.SteamCmd)
                 if ([string]::IsNullOrEmpty($steamLogDir)) { $steamLogDir = '.' }
                 $steamLogDir = Join-Path $steamLogDir 'logs'
-                Write-Log "    原始日志：$steamLogDir\console_log.txt / workshop_log.txt"
+                Write-Log (T '    原始日志：{0}\console_log.txt / workshop_log.txt' $steamLogDir)
 
                 if ($failFast) {
-                    Write-Log "  → 已设置为「失败即停」，终止后续任务"
-                    if ($failedIds.Count -gt 0) { Write-Log "    失败项：$($failedIds -join ', ')" }
-                    Write-Log "===== 已终止：成功 $okCount，失败 $failCount ====="
+                    Write-Log (T '  → 已设置为「失败即停」，终止后续任务')
+                    if ($failedIds.Count -gt 0) { Write-Log (T '    失败项：{0}' ($failedIds -join ', ')) }
+                    Write-Log (T '===== 已终止：成功 {0}，失败 {1} =====' $okCount $failCount)
                     return
                 } else {
-                    Write-Log "  → 跳过失败的 Mod，继续下一批"
+                    Write-Log (T '  → 跳过失败的 Mod，继续下一批')
                 }
             }
         }
 
         if ($cancelled) {
-            Write-Log "===== 已取消：成功 $okCount，失败 $failCount ====="
+            Write-Log (T '===== 已取消：成功 {0}，失败 {1} =====' $okCount $failCount)
         } else {
-            if ($failedIds.Count -gt 0) { Write-Log "    失败项：$($failedIds -join ', ')" }
-            Write-Log "===== 全部完成：成功 $okCount，失败 $failCount ====="
+            if ($failedIds.Count -gt 0) { Write-Log (T '    失败项：{0}' ($failedIds -join ', ')) }
+            Write-Log (T '===== 全部完成：成功 {0}，失败 {1} =====' $okCount $failCount)
         }
         } catch {
-            Write-Log "[系统] 下载线程异常：$($_.Exception.Message)"
+            Write-Log (T '[系统] 下载线程异常：{0}' ($_.Exception.Message))
         } finally {
             $sync.Running = $false
         }
@@ -1223,7 +1391,7 @@ function Start-Download {
         $script:PSInstance = $null
         $script:Runspace   = $null
         $sync.Running = $false
-        [void]$sync.Log.Add("[系统] 下载启动失败：$_")
+        [void]$sync.Log.Add((T '[系统] 下载启动失败：{0}' $_))
         throw
     }
 }
@@ -1250,18 +1418,18 @@ $timer.Add_Tick({
         try {
             $errCol = $script:PSInstance.Streams.Error
             if ($errCol.Count -gt 0) {
-                foreach ($e in @($errCol)) { [void]$sync.Log.Add("[系统] 后台错误：$e") }
+                foreach ($e in @($errCol)) { [void]$sync.Log.Add((T '[系统] 后台错误：{0}' $e)) }
                 $errCol.Clear()
             }
         } catch { }
     }
     if ($sync.Running) {
         $btnGo.Enabled = $false
-        $btnGo.Text    = "下载中..."
+        $btnGo.Text    = (T '下载中...')
         $btnStop.Enabled = $true
     } else {
         $btnGo.Enabled = $true
-        $btnGo.Text    = "开始下载"
+        $btnGo.Text    = (T '开始下载')
         $btnStop.Enabled = $false
     }
 })
@@ -1271,7 +1439,7 @@ $timer.Start()
 $btnGo.Add_Click({
     if ($sync.Running) { return }
     if (-not $cmbGame.SelectedItem) {
-        [System.Windows.Forms.MessageBox]::Show("请先选择游戏")
+        [System.Windows.Forms.MessageBox]::Show((T '请先选择游戏'))
         return
     }
 
@@ -1279,19 +1447,19 @@ $btnGo.Add_Click({
     $gameCfg = $Cfg.Games[$appId]
 
     if ($appId -notmatch '^\d+$') {
-        [System.Windows.Forms.MessageBox]::Show("AppID 非法（应为纯数字）：$appId")
+        [System.Windows.Forms.MessageBox]::Show((T 'AppID 非法（应为纯数字）：{0}' $appId))
         return
     }
 
     if ($gameCfg.CopyToMods -and -not $gameCfg.ModsDir) {
-        [System.Windows.Forms.MessageBox]::Show("该游戏尚未配置 Mods 目录，请点击「管理游戏」或「配置当前游戏」")
+        [System.Windows.Forms.MessageBox]::Show((T '该游戏尚未配置 Mods 目录，请点击「管理游戏」或「配置当前游戏」'))
         return
     }
 
     $ids = @(Extract-ModIds $txtInput.Text)
 
     if (-not $ids -or $ids.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("没有识别到有效的 Mod ID")
+        [System.Windows.Forms.MessageBox]::Show((T '没有识别到有效的 Mod ID'))
         return
     }
 
@@ -1299,10 +1467,10 @@ $btnGo.Add_Click({
     $sync.FailFast = $rbStop.Checked
     $sync.Cancel   = $false
     $sync.Running  = $true
-    $modeText = if ($rbStop.Checked) { "失败即停" } else { "跳过失败继续" }
-    $loginDesc = if ($Cfg.SteamUser) { "用户名 $($Cfg.SteamUser)" } else { '匿名' }
-    [void]$sync.Log.Add("[系统] 环境：v$AppVersion | SteamCMD：$($Cfg.SteamCmd) | 登录：$loginDesc | 安装目录：$($Cfg.InstallDir) | 每批：$BatchSize")
-    [void]$sync.Log.Add("[系统] 游戏：$($gameCfg.Name) | 识别到 $($ids.Count) 个 Mod ID | 模式：$modeText")
+    $modeText = if ($rbStop.Checked) { (T '失败即停') } else { (T '跳过失败继续') }
+    $loginDesc = if ($Cfg.SteamUser) { (T '用户名 {0}' $Cfg.SteamUser) } else { (T '匿名') }
+    [void]$sync.Log.Add((T '[系统] 环境：v{0} | SteamCMD：{1} | 登录：{2} | 安装目录：{3} | 每批：{4}' $AppVersion $Cfg.SteamCmd $loginDesc $Cfg.InstallDir $BatchSize))
+    [void]$sync.Log.Add((T '[系统] 游戏：{0} | 识别到 {1} 个 Mod ID | 模式：{2}' (Get-GameDisplayName $gameCfg $appId) $ids.Count $modeText))
     Start-Download -Ids $ids
     $btnStop.Enabled = $true
 })
@@ -1310,27 +1478,27 @@ $btnGo.Add_Click({
 $btnStop.Add_Click({
     if (-not $sync.Running) { return }
     $sync.Cancel = $true
-    [void]$sync.Log.Add("[系统] 已请求停止：正在终止当前 SteamCMD 进程并停止后续批次")
+    [void]$sync.Log.Add((T '[系统] 已请求停止：正在终止当前 SteamCMD 进程并停止后续批次'))
 })
 
 $btnImport.Add_Click({
     $fd = New-Object System.Windows.Forms.OpenFileDialog
-    $fd.Filter = "文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*"
-    $fd.Title = "选择包含 Mod ID 列表的文件"
+    $fd.Filter = (T '文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*')
+    $fd.Title = (T '选择包含 Mod ID 列表的文件')
     if ($fd.ShowDialog() -ne "OK") { return }
 
     try {
         $content = [System.IO.File]::ReadAllText($fd.FileName, [System.Text.Encoding]::UTF8)
 
         if ([string]::IsNullOrWhiteSpace($content)) {
-            [System.Windows.Forms.MessageBox]::Show("文件是空的，请选择包含 Mod ID 的文件")
+            [System.Windows.Forms.MessageBox]::Show((T '文件是空的，请选择包含 Mod ID 的文件'))
             return
         }
 
         $ids = @(Extract-ModIds $content)
 
         if (-not $ids -or $ids.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("文件中没有找到有效的 Mod ID")
+            [System.Windows.Forms.MessageBox]::Show((T '文件中没有找到有效的 Mod ID'))
             return
         }
 
@@ -1342,9 +1510,9 @@ $btnImport.Add_Click({
         }
 
         $fileName = [System.IO.Path]::GetFileName($fd.FileName)
-        [void]$sync.Log.Add("[系统] 从 $fileName 导入了 $($ids.Count) 个 Mod ID")
+        [void]$sync.Log.Add((T '[系统] 从 {0} 导入了 {1} 个 Mod ID' $fileName $ids.Count))
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("读取文件失败：$_")
+        [System.Windows.Forms.MessageBox]::Show((T '读取文件失败：{0}' $_))
     }
 })
 
@@ -1359,7 +1527,7 @@ $btnOpen.Add_Click({
     } elseif ($Cfg.InstallDir -and (Test-Path -LiteralPath $Cfg.InstallDir)) {
         Start-Process explorer.exe $Cfg.InstallDir
     } else {
-        [System.Windows.Forms.MessageBox]::Show("目录尚未配置")
+        [System.Windows.Forms.MessageBox]::Show((T '目录尚未配置'))
     }
 })
 
@@ -1377,7 +1545,7 @@ $btnGlobalSettings.Add_Click({
         $Cfg.InstallDir = Normalize-InstallDir $newCfg.InstallDir
         Save-Config $Cfg
         $sync.Cfg = $Cfg
-        [void]$sync.Log.Add("[系统] 全局配置已保存")
+        [void]$sync.Log.Add((T '[系统] 全局配置已保存'))
     }
 })
 
@@ -1387,7 +1555,7 @@ $btnConfigCurrent.Add_Click({
     $g = $Cfg.Games[$appId]
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "配置：$($g.Name)"
+    $dlg.Text = (T '配置：{0}' (Get-GameDisplayName $g $appId))
     $dlg.Size = [System.Drawing.Size]::new(560, 200)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = "FixedDialog"
@@ -1396,7 +1564,7 @@ $btnConfigCurrent.Add_Click({
     $dlg.Font = [System.Drawing.Font]::new("Microsoft YaHei UI", 9)
 
     $lbl1 = New-Object System.Windows.Forms.Label
-    $lbl1.Text = "Mods 目录："
+    $lbl1.Text = (T 'Mods 目录：')
     $lbl1.Location = [System.Drawing.Point]::new(20, 30)
     $lbl1.Size = [System.Drawing.Size]::new(80, 24)
     $dlg.Controls.Add($lbl1)
@@ -1418,21 +1586,21 @@ $btnConfigCurrent.Add_Click({
     $dlg.Controls.Add($btnB)
 
     $chk = New-Object System.Windows.Forms.CheckBox
-    $chk.Text = "下载后自动复制到 Mods 目录"
+    $chk.Text = (T '下载后自动复制到 Mods 目录')
     $chk.Location = [System.Drawing.Point]::new(105, 70)
     $chk.Size = [System.Drawing.Size]::new(300, 24)
     $chk.Checked = [bool]$g.CopyToMods
     $dlg.Controls.Add($chk)
 
     $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = "保存"
+    $btnOk.Text = (T '保存')
     $btnOk.Location = [System.Drawing.Point]::new(310, 115)
     $btnOk.Size = [System.Drawing.Size]::new(80, 30)
     $btnOk.DialogResult = "OK"
     $dlg.Controls.Add($btnOk)
 
     $btnC = New-Object System.Windows.Forms.Button
-    $btnC.Text = "取消"
+    $btnC.Text = (T '取消')
     $btnC.Location = [System.Drawing.Point]::new(400, 115)
     $btnC.Size = [System.Drawing.Size]::new(80, 30)
     $btnC.DialogResult = "Cancel"
@@ -1447,13 +1615,13 @@ $btnConfigCurrent.Add_Click({
         Save-Config $Cfg
         $sync.Cfg = $Cfg
         Refresh-GameCombo
-        [void]$sync.Log.Add("[系统] 已保存 $($g.Name) 的配置")
+        [void]$sync.Log.Add((T '[系统] 已保存 {0} 的配置' (Get-GameDisplayName $g $appId)))
     }
 })
 
 # ---------------- 启动前检查全局配置 ----------------
 if (-not (Test-GlobalConfigComplete $Cfg)) {
-    [void]$sync.Log.Add("[系统] 首次运行，请先完成全局设置")
+    [void]$sync.Log.Add((T '[系统] 首次运行，请先完成全局设置'))
     $newCfg = Show-GlobalSettingsDialog -CurrentCfg $Cfg
     if ($newCfg) {
         $Cfg.SteamCmd   = $newCfg.SteamCmd
@@ -1462,7 +1630,7 @@ if (-not (Test-GlobalConfigComplete $Cfg)) {
         Save-Config $Cfg
         $sync.Cfg = $Cfg
     } else {
-        [System.Windows.Forms.MessageBox]::Show("未完成设置，程序将退出。")
+        [System.Windows.Forms.MessageBox]::Show((T '未完成设置，程序将退出。'))
         $timer.Stop()
         return
     }

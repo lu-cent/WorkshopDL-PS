@@ -7,6 +7,7 @@
 # ============================================================
 
 $ErrorActionPreference = 'Continue'
+$env:WDL_LANG = 'zh'   # i18n：本测试断言中文输出，显式锁定 zh（与系统区域无关）
 $script:Total  = 0
 $script:Failed = 0
 
@@ -179,6 +180,145 @@ $cfgT = @{ SteamCmd = (Join-Path $tb 'steamcmd.exe'); InstallDir = $tb }
 Assert (Test-GlobalConfigComplete $cfgT) 'H1: 方括号目录下完整性检查=True'
 Assert (-not (Test-GlobalConfigComplete @{ SteamCmd = $tb; InstallDir = $tb })) 'L11: SteamCmd 是目录→False'
 Remove-Item -LiteralPath $tb -Recurse -Force
+
+# ---------------- i18n: Resolve-UiLang / EnTable / T / Get-GameDisplayName / 静态回归 ----------------
+Write-Host '== i18n: Resolve-UiLang =='
+
+$langCases = @(
+    @('en-US', 'zh-CN', 'en', 'env=en-US 覆盖 zh-CN 系统'),
+    @('EN',    'zh-CN', 'en', 'env=EN 大小写不敏感'),
+    @('en-GB', '',      'en', 'env=en-GB'),
+    @('zh',    'en-US', 'zh', 'env=zh 覆盖 en-US 系统'),
+    @('zh-CN', 'en-US', 'zh', 'env=zh-CN'),
+    @('zh-Hans','en-US','zh', 'env=zh-Hans'),
+    @('',      'zh-CN', 'zh', '空 env + zh-CN 系统'),
+    @('',      'zh-Hans','zh','空 env + zh-Hans 系统'),
+    @('',      'zh-TW', 'zh', '空 env + zh-TW 系统'),
+    @('',      'en-US', 'en', '空 env + en-US 系统'),
+    @('',      'ja-JP', 'en', '空 env + 非中文系统 → en'),
+    @($null,   'zh-CN', 'zh', 'null env + zh-CN 系统'),
+    @('  zh  ', 'en-US','zh', 'env 带空白 trim'),
+    @('fr',    'zh-CN', 'zh', '未识别 env 回落系统语言'),
+    @('',      $null,   'en', '空 env + null culture → en')
+)
+foreach ($lc in $langCases) {
+    $got = Resolve-UiLang $lc[0] $lc[1]
+    Assert ($got -ceq $lc[2]) ("Resolve-UiLang: " + $lc[3] + " → $got")
+}
+
+Write-Host '== i18n: EnTable 完整性 =='
+$enTbl = $script:EnTable
+$usedKeys = New-Object System.Collections.Generic.HashSet[string]
+$srcText = [System.IO.File]::ReadAllText($MainScript, [System.Text.Encoding]::UTF8)
+foreach ($m in [regex]::Matches($srcText, "\bT\s+'((?:[^']|'')*)'")) {
+    [void]$usedKeys.Add($m.Groups[1].Value.Replace("''", "'"))
+}
+foreach ($m in [regex]::Matches($srcText, '\bT\s+"([^"]*)"')) {
+    [void]$usedKeys.Add($m.Groups[1].Value)
+}
+Assert ($enTbl -is [hashtable] -and $enTbl.Count -ge 80) ("EnTable 存在且 Count=$($enTbl.Count) ≥ 80")
+$badKey = 0; $badVal = 0; $cjkVal = 0
+foreach ($k in $enTbl.Keys) {
+    if ([string]::IsNullOrWhiteSpace([string]$k)) { $badKey++ }
+    $v = [string]$enTbl[$k]
+    if ([string]::IsNullOrWhiteSpace($v)) { $badVal++ }
+    if ($v -match '[\u4e00-\u9fff]') { $cjkVal++ }
+}
+Assert ($badKey -eq 0) 'EnTable: 所有 key 非空'
+Assert ($badVal -eq 0) 'EnTable: 所有 value 非空'
+Assert ($cjkVal -eq 0) "EnTable: value 不含 CJK 字符（违规 $cjkVal 条）"
+
+$missingKeys = @()
+foreach ($k in $usedKeys) { if (-not $enTbl.ContainsKey($k)) { $missingKeys += $k } }
+$unusedKeys = @()
+foreach ($k in $enTbl.Keys) { if (-not $usedKeys.Contains($k)) { $unusedKeys += $k } }
+Assert ($usedKeys.Count -ge 80) "静态: ps1 中 T 调用 key 数=$($usedKeys.Count)（≥80）"
+Assert ($missingKeys.Count -eq 0) ("静态: 所有 T 调用 key 均在 EnTable 中（缺失 " + $missingKeys.Count + "）")
+Assert ($unusedKeys.Count -eq 0) ("静态: EnTable 无未使用条目（多余 " + $unusedKeys.Count + "）")
+
+Write-Host '== i18n: T 行为 =='
+$origLang = $script:Lang
+$origSync = $script:sync
+try {
+    $script:Lang = 'zh'
+    Assert ((T '开始下载') -ceq '开始下载') 'T(zh): 返回 key 原文'
+    Assert ((T '配置：{0}' 'RimWorld') -ceq '配置：RimWorld') 'T(zh): 占位符格式化作用于 key'
+    $script:Lang = 'en'
+    Assert ((T '开始下载') -ceq 'Start download') 'T(en): 返回英文翻译'
+    Assert ((T '(批次 {0}/{1}) 下载 {2} 个 Mod：{3}' 1 2 3 'a, b') -ceq '(Batch 1/2) Downloading 3 mod(s): a, b') 'T(en): 多占位符格式化正确'
+    Assert ((T '不存在的 key') -ceq '不存在的 key') 'T(en): 缺 key 回落原文'
+    # worker 场景：$script:EnTable 不可见（worker runspace），由 $sync.En 驱动
+    $savedTbl = $script:EnTable
+    try {
+        $script:EnTable = $null
+        $script:sync = @{ En = @{ '开始下载' = 'Start download'; '配置：{0}' = 'Configure: {0}' } }
+        Assert ((T '开始下载') -ceq 'Start download') 'T(worker,en): $sync.En 非空时翻译'
+        Assert ((T '配置：{0}' 'RimWorld') -ceq 'Configure: RimWorld') 'T(worker,en): 带参数格式化'
+        $script:sync = @{ En = @{} }
+        Assert ((T '开始下载') -ceq '开始下载') 'T(worker,zh): $sync.En 空表返回 key'
+    } finally {
+        $script:EnTable = $savedTbl
+    }
+} finally {
+    $script:Lang = $origLang
+    $script:sync = $origSync
+}
+
+Write-Host '== i18n: Get-GameDisplayName =='
+$gRim = @{ Name = '环世界 (RimWorld)' }
+$gExplicit = @{ Name = 'x'; En = 'Explicit Name' }
+$gCustom = @{ Name = 'My Custom Game' }
+try {
+    $script:Lang = 'zh'
+    Assert ((Get-GameDisplayName $gRim '294100') -ceq '环世界 (RimWorld)') 'GameDisplay(zh): 返回中文原名'
+    $script:Lang = 'en'
+    Assert ((Get-GameDisplayName $gRim '294100') -ceq 'RimWorld') 'GameDisplay(en): 按 AppId 取预设 En'
+    Assert ((Get-GameDisplayName @{ Name = '求生之路2 (L4D2)' }) -ceq 'Left 4 Dead 2 (L4D2)') 'GameDisplay(en): 无 AppId 按原名匹配预设'
+    Assert ((Get-GameDisplayName $gExplicit '999') -ceq 'Explicit Name') 'GameDisplay(en): 显式 En 优先'
+    Assert ((Get-GameDisplayName $gCustom '999') -ceq 'My Custom Game') 'GameDisplay(en): 自定义游戏回落存储名'
+    Assert ((Get-GameDisplayName $null '294100') -ceq '') 'GameDisplay: null 安全返回空串'
+} finally {
+    $script:Lang = $origLang
+}
+
+Write-Host '== i18n: 静态回归 =='
+$cjkRe = '[\u4e00-\u9fff]'
+$staticPats = @(
+    @(('\.Text\s*=\s*"[^"]*' + $cjkRe), '.Text 赋值无直接中文'),
+    @(('\.Title\s*=\s*"[^"]*' + $cjkRe), '.Title 赋值无直接中文'),
+    @(('Write-Log\s+"[^"]*' + $cjkRe), 'Write-Log 无直接中文串'),
+    @(('Log\.Add\(\s*"[^"]*' + $cjkRe), 'Log.Add 无直接中文串'),
+    @(('\.Show\(\s*"[^"]*' + $cjkRe), 'MessageBox.Show 无直接中文串'),
+    @(('\.Filter\s*=\s*"[^"]*' + $cjkRe), '.Filter 赋值无直接中文'),
+    @(('Columns\.Add\(\s*"[^"]*' + $cjkRe), 'Columns.Add 无直接中文'),
+    @(('throw\s+"[^"]*' + $cjkRe), 'throw 无直接中文串')
+)
+foreach ($sp in $staticPats) {
+    $hits = @([regex]::Matches($srcText, $sp[0]))
+    Assert ($hits.Count -eq 0) ("静态: " + $sp[1] + "（命中 $($hits.Count)）")
+}
+$addScriptCount = @([regex]::Matches($srcText, '\.AddScript\(')).Count
+$addStmtCount = @([regex]::Matches($srcText, '\.AddStatement\(')).Count
+Assert ($addScriptCount -eq 1) "静态: AddScript 单次（实际 $addScriptCount）"
+Assert ($addStmtCount -eq 0) "静态: 无 AddStatement（实际 $addStmtCount）"
+
+# worker 注入函数：主脚本 funcDefs 含 T；harness injectNames 与之一致
+foreach ($fn in @('Get-WorkshopFailureReason', 'Get-RetryDelayMs', 'Get-FailureAdvice', 'T')) {
+    $pat = 'Get-Command ' + [regex]::Escape($fn) + '\)\.Definition'
+    Assert ($srcText -match $pat) "静态: funcDefs 注入 $fn"
+}
+$hdrText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'worker-harness-watchdog.ps1'), [System.Text.Encoding]::UTF8)
+$m = [regex]::Match($hdrText, '\$injectNames\s*=\s*@\(([^)]*)\)')
+$hNames = @()
+if ($m.Success) { foreach ($x in [regex]::Matches($m.Groups[1].Value, "'([^']+)'")) { $hNames += $x.Groups[1].Value } }
+Assert (($hNames -join ',') -ceq 'Get-WorkshopFailureReason,Get-RetryDelayMs,Get-FailureAdvice,T') ("静态: harness injectNames 为 4 个含 T（实际 " + ($hNames -join ',') + "）")
+Assert ($hdrText -match "\`$sync\.En\s*=") '静态: harness sync.En 已设置'
+Assert ($hdrText -match "WDL_LANG\s*=\s*'zh'") '静态: harness 锁定 WDL_LANG=zh'
+Assert ($srcText -match '\$sync\.En\s*=') '静态: 主脚本设置 $sync.En'
+
+# BOM 红线：PS 5.1 解析含中文 .ps1 必须带 BOM
+$mainBytes = [System.IO.File]::ReadAllBytes($MainScript)
+Assert ((@($mainBytes[0..2]) -join ',') -ceq '239,187,191') '静态: WorkshopDL-PS.ps1 带 UTF-8 BOM'
 
 # ---------------- 汇总 ----------------
 Write-Host ''

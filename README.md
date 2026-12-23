@@ -45,6 +45,7 @@
 ## 特性
 
 - 纯 PowerShell + WinForms，Windows 系统自带，无需安装任何运行环境
+- 界面语言：默认跟随系统（中文系统中文，其他英文）；可用环境变量 `WDL_LANG=en` / `WDL_LANG=zh` 强制切换
 - 图形界面，粘贴 Mod ID 即可批量下载
 - 自动识别创意工坊链接、逗号、空格、换行等多种格式
 - 支持从 SteamCMD 脚本文件批量导入 Mod ID
