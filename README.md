@@ -7,6 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%205.1%2B-blue)
 
 ![主界面](docs/screenshot.png)
+![界面一览：主窗口 → 管理游戏 → 全局设置](docs/demo.gif)
 
 带图形界面的 Steam 创意工坊 Mod 批量下载器，基于 SteamCMD，零依赖。
 

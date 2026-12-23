@@ -7,6 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%205.1%2B-blue)
 
 ![Main window](docs/screenshot.png)
+![UI overview: main window → Manage games → Global settings](docs/demo.gif)
 
 A GUI batch downloader for Steam Workshop mods, built on SteamCMD, with zero dependencies.
 
