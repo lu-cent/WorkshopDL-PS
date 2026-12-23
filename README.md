@@ -1,5 +1,7 @@
 # WorkshopDL-PS
 
+简体中文 | [English](README.en.md)
+
 [![Latest release](https://img.shields.io/github/v/release/lu-cent/WorkshopDL-PS)](https://github.com/lu-cent/WorkshopDL-PS/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/lu-cent/WorkshopDL-PS)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%205.1%2B-blue)
@@ -125,6 +127,7 @@ SteamCMD 需要先缓存登录凭据，打开命令行运行一次：
 - 十字军之王3
 - 钢铁雄心4
 - 太空工程师
+- 暗黑地牢 (Darkest Dungeon)
 
 其他游戏可通过「管理游戏」手动添加 AppID。
 
