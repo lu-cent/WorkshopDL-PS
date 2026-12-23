@@ -1,12 +1,42 @@
 ﻿# WorkshopDL-PS
 
-![截图](https://github.com/user-attachments/assets/ac230132-2cee-4e26-a599-71d9305f103b)
+![主界面](docs/screenshot.png)
 
 带图形界面的 Steam 创意工坊 Mod 批量下载器，基于 SteamCMD，零依赖。
 
 ## 下载
 
-前往 [Releases](https://github.com/lu-cent/WorkshopDL-PS/releases) 页面下载最新版 `WorkshopDL-PS.exe`，双击即可运行（无需安装 PowerShell 模块）。
+**直接下载最新版（v1.0.1）**：
+
+| 文件 | 说明 |
+|---|---|
+| [WorkshopDL-PS.exe](https://github.com/lu-cent/WorkshopDL-PS/releases/latest/download/WorkshopDL-PS.exe) | 双击即可运行（约 100 KB，无需安装 PowerShell 模块） |
+| [WorkshopDL-PS.ps1](https://github.com/lu-cent/WorkshopDL-PS/releases/latest/download/WorkshopDL-PS.ps1) | 脚本版（纯文本，可先打开审阅；用 `powershell.exe -ExecutionPolicy Bypass -File .\WorkshopDL-PS.ps1` 运行） |
+| [SHA256SUMS.txt](https://github.com/lu-cent/WorkshopDL-PS/releases/latest/download/SHA256SUMS.txt) | 校验和（与上一次运行算出的哈希对比） |
+
+完整版本说明与历史版本见 [Releases](https://github.com/lu-cent/WorkshopDL-PS/releases)。
+
+也可以使用 winget 安装（清单提交审核中，上架后生效）：
+
+    winget install -e --id lu-cent.WorkshopDL-PS
+
+> 第一次运行提示「Windows 已保护你的电脑」或杀毒软件报可疑？这是未签名小工具的常见提示，处理办法见下方「[关于 SmartScreen / 杀毒软件提示](#关于-smartscreen--杀毒软件提示未签名)」。
+
+## 关于 SmartScreen / 杀毒软件提示（未签名）
+
+本工具的 `WorkshopDL-PS.exe` 是用 [ps2exe](https://github.com/MScholtes/PS2EXE) 把 `WorkshopDL-PS.ps1` 打包成的单文件，**没有购买代码签名证书**，所以第一次下载运行时 Windows 可能拦一下。这是未签名小工具的常见情况，不是检测到病毒：
+
+- **SmartScreen 蓝色弹窗「Windows 已保护你的电脑」**：点「更多信息」→「仍要运行」。
+- **杀毒软件报可疑 / 启发式拦截**（ps2exe 打包的脚本类 exe 常见误报）：可把文件加入信任或白名单；或者干脆不用 exe：
+  - 下载 `WorkshopDL-PS.ps1`，先用文本编辑器看一眼（纯 PowerShell 脚本，全部逻辑可读），再运行：
+    ```
+    powershell.exe -ExecutionPolicy Bypass -File .\WorkshopDL-PS.ps1
+    ```
+  - 也可以照下方「方式二」自己用 `Invoke-ps2exe` 从脚本编译一份 exe。
+- **核对文件完整性**：在 PowerShell 里算哈希，与 Release 里的 `SHA256SUMS.txt` 对比：
+  ```
+  Get-FileHash .\WorkshopDL-PS.exe -Algorithm SHA256
+  ```
 
 ## 特性
 
@@ -94,6 +124,10 @@ SteamCMD 需要先缓存登录凭据，打开命令行运行一次：
 其他游戏可通过「管理游戏」手动添加 AppID。
 
 ## 常见问题
+
+**Q: Windows 提示「Windows 已保护你的电脑」/ 杀毒软件报毒？**
+
+见上方「关于 SmartScreen / 杀毒软件提示（未签名）」：点「更多信息 → 仍要运行」、核对 SHA256，或改用 `.ps1` 直接运行。
 
 **Q: 提示「下载失败」？**
 
