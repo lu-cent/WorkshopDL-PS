@@ -1,4 +1,4 @@
-﻿# WorkshopDL-PS
+# WorkshopDL-PS
 
 [![Latest release](https://img.shields.io/github/v/release/lu-cent/WorkshopDL-PS)](https://github.com/lu-cent/WorkshopDL-PS/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/lu-cent/WorkshopDL-PS)](LICENSE)
@@ -10,7 +10,7 @@
 
 ## 下载
 
-**直接下载最新版（v1.0.1）**：
+**直接下载最新版（v1.1.0）**：
 
 | 文件 | 说明 |
 |---|---|

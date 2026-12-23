@@ -7,7 +7,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # ---------------- 常量 ----------------
-$AppVersion = "1.0.1"
+$AppVersion = "1.1.0"
 $ConfigDir  = Join-Path $env:APPDATA "WorkshopDL-PS"
 $ConfigPath = Join-Path $ConfigDir "config.json"
 $BatchSize  = 20    # 每次 SteamCMD 调用合并下载的 Mod 数量
